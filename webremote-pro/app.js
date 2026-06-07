@@ -22,6 +22,74 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    // Toast Notification Helper
+    function showToast(message, type = 'info') {
+        let toastContainer = document.getElementById('toast-container');
+        if (!toastContainer) {
+            toastContainer = document.createElement('div');
+            toastContainer.id = 'toast-container';
+            toastContainer.style.cssText = `
+                position: fixed;
+                bottom: 80px;
+                left: 50%;
+                transform: translateX(-50%);
+                z-index: 1000;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                pointer-events: none;
+                width: calc(100% - 32px);
+                max-width: 400px;
+            `;
+            document.body.appendChild(toastContainer);
+        }
+        
+        const toast = document.createElement('div');
+        toast.style.cssText = `
+            background: rgba(15, 17, 33, 0.9);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 12px;
+            padding: 12px 16px;
+            color: #f0f2ff;
+            font-size: 0.85rem;
+            font-weight: 500;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+            animation: toastIn 0.35s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+            transition: all 0.3s ease;
+        `;
+        
+        let icon = 'info';
+        if (type === 'success') {
+            icon = 'check_circle';
+            toast.style.borderLeft = '3px solid #10b981';
+        } else if (type === 'error') {
+            icon = 'error';
+            toast.style.borderLeft = '3px solid #ef4444';
+        } else {
+            toast.style.borderLeft = '3px solid #3b82f6';
+        }
+        
+        toast.innerHTML = `
+            <span class="material-symbols-outlined" style="color: ${type === 'success' ? '#10b981' : type === 'error' ? '#ef4444' : '#3b82f6'}">${icon}</span>
+            <span>${message}</span>
+        `;
+        
+        toastContainer.appendChild(toast);
+        
+        setTimeout(() => {
+            toast.style.opacity = '0';
+            toast.style.transform = 'translate(-50%, 10px)';
+            setTimeout(() => {
+                toast.remove();
+            }, 300);
+        }, 3000);
+    }
+
     // Tab Navigation
     tabBtns.forEach(btn => {
         btn.addEventListener('click', () => {
@@ -469,16 +537,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function downloadFile(filePath) {
+        const fileName = filePath.split('/').pop();
+        showToast(`Download started: ${fileName}`, 'info');
         const url = `/api/files/download?file=${encodeURIComponent(filePath)}`;
         window.open(url, '_blank');
     }
 
     async function deleteItem(filePath) {
+        const fileName = filePath.split('/').pop();
         const res = await sendCommand('/api/files/delete', { path: filePath });
         if (res && res.status === 'ok') {
+            showToast(`Deleted ${fileName}`, 'success');
             loadFiles(currentFilesPath);
         } else {
-            alert('Failed to delete: ' + (res ? res.message : 'Unknown error'));
+            showToast('Failed to delete: ' + (res ? res.message : 'Unknown error'), 'error');
         }
     }
 
@@ -494,6 +566,7 @@ document.addEventListener('DOMContentLoaded', () => {
         uploadProgressText.textContent = `Uploading ${files.length} file(s)...`;
         uploadProgressPercent.textContent = '0%';
         uploadProgressFill.style.width = '0%';
+        showToast(`Starting upload of ${files.length} file(s)`, 'info');
 
         const xhr = new XMLHttpRequest();
         xhr.open('POST', `/api/files/upload?dir=${encodeURIComponent(currentFilesPath)}`, true);
@@ -511,18 +584,19 @@ document.addEventListener('DOMContentLoaded', () => {
             if (xhr.status === 200) {
                 const res = JSON.parse(xhr.responseText);
                 if (res.status === 'ok') {
+                    showToast('Upload completed successfully!', 'success');
                     loadFiles(currentFilesPath);
                 } else {
-                    alert('Upload failed: ' + res.message);
+                    showToast('Upload failed: ' + res.message, 'error');
                 }
             } else {
-                alert('Upload failed with server error.');
+                showToast('Upload failed with server error.', 'error');
             }
         };
 
         xhr.onerror = () => {
             uploadProgressContainer.style.display = 'none';
-            alert('Error making upload request.');
+            showToast('Error making upload request.', 'error');
         };
 
         xhr.send(formData);
