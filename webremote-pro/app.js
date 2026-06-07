@@ -375,6 +375,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // --- File Manager / Sharing ---
     let currentFilesPath = 'Downloads';
+    const selectedPaths = new Set();
     const filesBreadcrumbs = document.getElementById('files-breadcrumbs');
     const fileList = document.getElementById('file-list');
     const fileListEmpty = document.getElementById('file-list-empty');
@@ -385,6 +386,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const uploadProgressText = document.getElementById('upload-progress-text');
     const uploadProgressPercent = document.getElementById('upload-progress-percent');
     const uploadProgressFill = document.getElementById('upload-progress-fill');
+    
+    // Selection Actions DOM Elements
+    const selectionActionsPanel = document.getElementById('selection-actions-panel');
+    const selectionCount = document.getElementById('selection-count');
+    const btnDownloadSelected = document.getElementById('btn-download-selected');
+    const btnDeleteSelected = document.getElementById('btn-delete-selected');
+    const btnClearSelection = document.getElementById('btn-clear-selection');
 
     function formatBytes(bytes) {
         if (bytes === 0) return '0 Bytes';
@@ -408,6 +416,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadFiles(path) {
         currentFilesPath = path;
+        selectedPaths.clear();
+        updateSelectionPanel();
         updateBreadcrumbs(path);
         
         const res = await sendCommand('/api/files/list', { path });
@@ -434,6 +444,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     });
 
                     li.innerHTML = `
+                        <input type="checkbox" class="file-checkbox">
                         <div class="file-info-col">
                             <span class="material-symbols-outlined file-icon ${iconClass}">${iconName}</span>
                             <div class="file-details">
@@ -442,16 +453,27 @@ document.addEventListener('DOMContentLoaded', () => {
                             </div>
                         </div>
                         <div class="file-actions-col">
-                            ${!item.is_dir ? `
-                                <button class="btn btn-file-action download" title="Download">
-                                    <span class="material-symbols-outlined">download</span>
-                                </button>
-                            ` : ''}
+                            <button class="btn btn-file-action download" title="Download">
+                                <span class="material-symbols-outlined">download</span>
+                            </button>
                             <button class="btn btn-file-action delete" title="Delete">
                                 <span class="material-symbols-outlined">delete</span>
                             </button>
                         </div>
                     `;
+
+                    // Bind checkbox click
+                    const checkbox = li.querySelector('.file-checkbox');
+                    checkbox.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        vibrate(8);
+                        if (checkbox.checked) {
+                            selectedPaths.add(item.path);
+                        } else {
+                            selectedPaths.delete(item.path);
+                        }
+                        updateSelectionPanel();
+                    });
 
                     // Bind item click
                     const infoCol = li.querySelector('.file-info-col');
@@ -465,13 +487,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     });
 
                     // Bind download action
-                    if (!item.is_dir) {
-                        li.querySelector('.download').addEventListener('click', (e) => {
-                            e.stopPropagation();
-                            vibrate(12);
-                            downloadFile(item.path);
-                        });
-                    }
+                    li.querySelector('.download').addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        vibrate(12);
+                        downloadFile(item.path);
+                    });
 
                     // Bind delete action
                     li.querySelector('.delete').addEventListener('click', (e) => {
@@ -538,9 +558,48 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function downloadFile(filePath) {
         const fileName = filePath.split('/').pop();
-        showToast(`Download started: ${fileName}`, 'info');
-        const url = `/api/files/download?file=${encodeURIComponent(filePath)}`;
-        window.open(url, '_blank');
+        
+        uploadProgressContainer.style.display = 'flex';
+        uploadProgressText.textContent = `Downloading ${fileName}...`;
+        uploadProgressPercent.textContent = '0%';
+        uploadProgressFill.style.width = '0%';
+        showToast(`Starting download of ${fileName}`, 'info');
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', `/api/files/download?file=${encodeURIComponent(filePath)}`, true);
+        xhr.responseType = 'blob';
+
+        xhr.onprogress = (e) => {
+            if (e.lengthComputable) {
+                const percentComplete = Math.round((e.loaded / e.total) * 100);
+                uploadProgressPercent.textContent = `${percentComplete}%`;
+                uploadProgressFill.style.width = `${percentComplete}%`;
+            }
+        };
+
+        xhr.onload = () => {
+            uploadProgressContainer.style.display = 'none';
+            if (xhr.status === 200) {
+                const blob = xhr.response;
+                const link = document.createElement('a');
+                link.href = window.URL.createObjectURL(blob);
+                link.download = fileName;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                window.URL.revokeObjectURL(link.href);
+                showToast(`Downloaded ${fileName} successfully`, 'success');
+            } else {
+                showToast(`Download failed: HTTP ${xhr.status}`, 'error');
+            }
+        };
+
+        xhr.onerror = () => {
+            uploadProgressContainer.style.display = 'none';
+            showToast('Error downloading file.', 'error');
+        };
+
+        xhr.send();
     }
 
     async function deleteItem(filePath) {
@@ -602,6 +661,99 @@ document.addEventListener('DOMContentLoaded', () => {
         xhr.send(formData);
     }
 
+    function updateSelectionPanel() {
+        if (selectedPaths.size > 0) {
+            selectionActionsPanel.style.display = 'flex';
+            selectionCount.textContent = `${selectedPaths.size} item(s) selected`;
+        } else {
+            selectionActionsPanel.style.display = 'none';
+        }
+    }
+
+    function downloadMultiple(paths) {
+        showToast(`Starting zip download of ${paths.length} items`, 'info');
+        
+        uploadProgressContainer.style.display = 'flex';
+        uploadProgressText.textContent = `Downloading ${paths.length} items...`;
+        uploadProgressPercent.textContent = '0%';
+        uploadProgressFill.style.width = '0%';
+
+        const queryPaths = paths.map(p => encodeURIComponent(p)).join(',');
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', `/api/files/download?files=${queryPaths}`, true);
+        xhr.responseType = 'blob';
+
+        xhr.onprogress = (e) => {
+            if (e.lengthComputable) {
+                const percentComplete = Math.round((e.loaded / e.total) * 100);
+                uploadProgressPercent.textContent = `${percentComplete}%`;
+                uploadProgressFill.style.width = `${percentComplete}%`;
+            }
+        };
+
+        xhr.onload = () => {
+            uploadProgressContainer.style.display = 'none';
+            if (xhr.status === 200) {
+                const blob = xhr.response;
+                const link = document.createElement('a');
+                link.href = window.URL.createObjectURL(blob);
+                link.download = "selected_files.zip";
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                window.URL.revokeObjectURL(link.href);
+                showToast(`Downloaded archive successfully`, 'success');
+                
+                selectedPaths.clear();
+                document.querySelectorAll('.file-checkbox').forEach(cb => cb.checked = false);
+                updateSelectionPanel();
+            } else {
+                showToast(`Download failed: HTTP ${xhr.status}`, 'error');
+            }
+        };
+
+        xhr.onerror = () => {
+            uploadProgressContainer.style.display = 'none';
+            showToast('Error downloading files.', 'error');
+        };
+
+        xhr.send();
+    }
+
+    btnClearSelection.addEventListener('click', () => {
+        vibrate(8);
+        selectedPaths.clear();
+        document.querySelectorAll('.file-checkbox').forEach(cb => cb.checked = false);
+        updateSelectionPanel();
+    });
+
+    btnDownloadSelected.addEventListener('click', () => {
+        vibrate(12);
+        if (selectedPaths.size === 0) return;
+        downloadMultiple(Array.from(selectedPaths));
+    });
+
+    btnDeleteSelected.addEventListener('click', async () => {
+        vibrate(25);
+        if (selectedPaths.size === 0) return;
+        if (confirm(`Are you sure you want to delete the ${selectedPaths.size} selected items?`)) {
+            const pathsArr = Array.from(selectedPaths);
+            selectedPaths.clear();
+            updateSelectionPanel();
+            
+            showToast(`Deleting ${pathsArr.length} item(s)...`, 'info');
+            let successCount = 0;
+            for (const path of pathsArr) {
+                const res = await sendCommand('/api/files/delete', { path });
+                if (res && res.status === 'ok') {
+                    successCount++;
+                }
+            }
+            showToast(`Deleted ${successCount} item(s)`, 'success');
+            loadFiles(currentFilesPath);
+        }
+    });
+
     btnFilesRefresh.addEventListener('click', () => {
         vibrate(10);
         loadFiles(currentFilesPath);
@@ -633,7 +785,6 @@ document.addEventListener('DOMContentLoaded', () => {
         uploadFiles(files);
     }, false);
 
-    // Initialize files tab load on tab selection
     tabBtns.forEach(btn => {
         btn.addEventListener('click', () => {
             const tabId = btn.getAttribute('data-tab');
@@ -643,7 +794,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    // --- Periodic Status Updates ---
     async function updateStatus() {
         try {
             const res = await sendCommand('/api/status');

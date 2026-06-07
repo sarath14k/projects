@@ -852,6 +852,72 @@ header p {
     to { opacity: 1; transform: translateY(0); }
 }
 
+/* Checkbox and Selection Panel styling */
+.file-checkbox {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    border: 2px solid var(--border-color);
+    border-radius: 5px;
+    outline: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.2s ease;
+    margin-right: 12px;
+    flex-shrink: 0;
+    position: relative;
+    background: rgba(255, 255, 255, 0.02);
+}
+
+.file-checkbox:checked {
+    background: var(--primary-neon);
+    border-color: var(--primary-neon);
+    box-shadow: 0 0 8px var(--primary-glow);
+}
+
+.file-checkbox:checked::after {
+    content: '✓';
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: bold;
+    position: absolute;
+}
+
+.selection-actions-panel {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: rgba(59, 130, 246, 0.15);
+    border: 1px solid rgba(59, 130, 246, 0.25);
+    border-radius: 12px;
+    padding: 8px 12px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    animation: fadeIn 0.2s ease;
+    flex-shrink: 0;
+}
+
+.selection-buttons {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.selection-buttons .btn {
+    padding: 6px 12px;
+    font-size: 0.75rem;
+    border-radius: 8px;
+}
+
+.selection-buttons .btn.icon-only {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+}
+
 @media (max-width: 480px) {
     .app-container {
         padding: 12px;

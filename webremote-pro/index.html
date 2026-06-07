@@ -190,6 +190,23 @@
                         </div>
                     </div>
                     
+                    <!-- Selection Actions Panel (Hidden by default) -->
+                    <div class="selection-actions-panel" id="selection-actions-panel" style="display: none;">
+                        <span id="selection-count">0 items selected</span>
+                        <div class="selection-buttons">
+                            <button class="btn btn-glass" id="btn-download-selected" title="Download Selected">
+                                <span class="material-symbols-outlined">download</span>
+                                <span>Download</span>
+                            </button>
+                            <button class="btn btn-glass danger" id="btn-delete-selected" title="Delete Selected">
+                                <span class="material-symbols-outlined">delete</span>
+                            </button>
+                            <button class="btn btn-glass icon-only" id="btn-clear-selection" title="Clear Selection">
+                                <span class="material-symbols-outlined">close</span>
+                            </button>
+                        </div>
+                    </div>
+                    
                     <div class="file-list-wrapper" id="file-drop-zone">
                         <div class="file-list-empty" id="file-list-empty" style="display: none;">
                             <span class="material-symbols-outlined large-icon">folder_open</span>

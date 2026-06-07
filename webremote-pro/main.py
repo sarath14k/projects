@@ -276,24 +276,80 @@ class WebRemoteHandler(http.server.SimpleHTTPRequestHandler):
         if parsed_path.path == '/api/files/download':
             query = urllib.parse.parse_qs(parsed_path.query)
             file_rel_path = query.get('file', [''])[0]
+            files_rel_param = query.get('files', [''])[0]
             
             root_dir = os.path.expanduser('~')
-            abs_path = os.path.abspath(os.path.join(root_dir, file_rel_path))
-            if not abs_path.startswith(root_dir) or not os.path.exists(abs_path) or os.path.isdir(abs_path):
-                self.send_error(403, "Access Denied or Not Found")
-                return
+            import zipfile
+            import io
             
+            def zip_dir(zip_file, dir_path, arc_prefix=""):
+                for root, dirs, files in os.walk(dir_path):
+                    for f in files:
+                        file_path = os.path.join(root, f)
+                        rel_path = os.path.relpath(file_path, dir_path)
+                        arcname = os.path.join(arc_prefix, rel_path) if arc_prefix else rel_path
+                        zip_file.write(file_path, arcname)
+
             try:
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/octet-stream')
-                self.send_header('Content-Disposition', f'attachment; filename="{os.path.basename(abs_path)}"')
-                self.send_header('Content-Length', str(os.path.getsize(abs_path)))
-                self.end_headers()
-                with open(abs_path, 'rb') as f:
-                    while chunk := f.read(64 * 1024):
-                        self.wfile.write(chunk)
+                if files_rel_param:
+                    paths = [p.strip() for p in files_rel_param.split(',') if p.strip()]
+                    if len(paths) > 1:
+                        zip_buffer = io.BytesIO()
+                        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+                            for rel_path in paths:
+                                abs_path = os.path.abspath(os.path.join(root_dir, rel_path))
+                                if not abs_path.startswith(root_dir) or not os.path.exists(abs_path):
+                                    continue
+                                if os.path.isdir(abs_path):
+                                    zip_dir(zip_file, abs_path, os.path.basename(abs_path))
+                                else:
+                                    zip_file.write(abs_path, os.path.basename(abs_path))
+                        
+                        zip_buffer.seek(0)
+                        zip_data = zip_buffer.getvalue()
+                        
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/zip')
+                        self.send_header('Content-Disposition', 'attachment; filename="selected_files.zip"')
+                        self.send_header('Content-Length', str(len(zip_data)))
+                        self.end_headers()
+                        self.wfile.write(zip_data)
+                        return
+                    elif len(paths) == 1:
+                        file_rel_path = paths[0]
+
+                abs_path = os.path.abspath(os.path.join(root_dir, file_rel_path))
+                if not abs_path.startswith(root_dir) or not os.path.exists(abs_path):
+                    self.send_error(403, "Access Denied or Not Found")
+                    return
+                
+                if os.path.isdir(abs_path):
+                    zip_buffer = io.BytesIO()
+                    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+                        zip_dir(zip_file, abs_path)
+                    
+                    zip_buffer.seek(0)
+                    zip_data = zip_buffer.getvalue()
+                    
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/zip')
+                    self.send_header('Content-Disposition', f'attachment; filename="{os.path.basename(abs_path)}.zip"')
+                    self.send_header('Content-Length', str(len(zip_data)))
+                    self.end_headers()
+                    self.wfile.write(zip_data)
+                    return
+                else:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Disposition', f'attachment; filename="{os.path.basename(abs_path)}"')
+                    self.send_header('Content-Length', str(os.path.getsize(abs_path)))
+                    self.end_headers()
+                    with open(abs_path, 'rb') as f:
+                        while chunk := f.read(64 * 1024):
+                            self.wfile.write(chunk)
+                    return
             except Exception as e:
-                self.send_error(500, f"Error sending file: {str(e)}")
+                self.send_error(500, f"Error processing download: {str(e)}")
             return
             
         elif parsed_path.path == '/':
