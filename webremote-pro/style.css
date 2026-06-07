@@ -585,8 +585,9 @@ header p {
 .files-container {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    height: 100%;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
 }
 
 .files-header {
@@ -596,17 +597,20 @@ header p {
     gap: 12px;
     padding-bottom: 8px;
     border-bottom: 1px solid var(--border-color);
+    flex-shrink: 0;
 }
 
 .files-breadcrumbs {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 0.85rem;
+    font-size: 0.8rem;
     color: var(--text-secondary);
     overflow-x: auto;
     white-space: nowrap;
     scrollbar-width: none;
+    flex: 1;
+    min-width: 0;
 }
 .files-breadcrumbs::-webkit-scrollbar {
     display: none;
@@ -639,6 +643,7 @@ header p {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
 }
 
 .btn.icon-only {
@@ -839,4 +844,45 @@ header p {
 @keyframes toastIn {
     from { opacity: 0; transform: translate(-50%, 20px); }
     to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@media (max-width: 480px) {
+    .app-container {
+        padding: 12px;
+    }
+    
+    .glass-card {
+        padding: 14px;
+    }
+    
+    /* Ensure the tab content matches height and scrolls appropriately */
+    .tab-content, .tab-pane {
+        min-height: 0;
+        overflow: hidden;
+    }
+    
+    .files-container {
+        gap: 10px;
+    }
+
+    .file-list-wrapper {
+        min-height: 0;
+    }
+
+    .file-item {
+        padding: 10px 12px;
+    }
+    
+    .desktop-shortcuts {
+        gap: 8px;
+    }
+    
+    .desktop-shortcuts .shortcut-btn {
+        padding: 10px 12px;
+        font-size: 0.75rem;
+    }
+    
+    .desktop-shortcuts .shortcut-btn span {
+        font-size: 1.1rem;
+    }
 }
