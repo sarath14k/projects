@@ -490,7 +490,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     li.querySelector('.download').addEventListener('click', (e) => {
                         e.stopPropagation();
                         vibrate(12);
-                        downloadFile(item.path);
+                        downloadFile(item.path, item.is_dir);
                     });
 
                     // Bind delete action
@@ -556,14 +556,15 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    function downloadFile(filePath) {
+    function downloadFile(filePath, isDir = false) {
         const fileName = filePath.split('/').pop();
+        const dlName = isDir ? `${fileName}.zip` : fileName;
         
         uploadProgressContainer.style.display = 'flex';
-        uploadProgressText.textContent = `Downloading ${fileName}...`;
+        uploadProgressText.textContent = `Downloading ${dlName}...`;
         uploadProgressPercent.textContent = '0%';
         uploadProgressFill.style.width = '0%';
-        showToast(`Starting download of ${fileName}`, 'info');
+        showToast(`Starting download of ${dlName}`, 'info');
 
         const xhr = new XMLHttpRequest();
         xhr.open('GET', `/api/files/download?file=${encodeURIComponent(filePath)}`, true);
@@ -583,12 +584,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 const blob = xhr.response;
                 const link = document.createElement('a');
                 link.href = window.URL.createObjectURL(blob);
-                link.download = fileName;
+                link.download = dlName;
                 document.body.appendChild(link);
                 link.click();
                 document.body.removeChild(link);
                 window.URL.revokeObjectURL(link.href);
-                showToast(`Downloaded ${fileName} successfully`, 'success');
+                showToast(`Downloaded ${dlName} successfully`, 'success');
             } else {
                 showToast(`Download failed: HTTP ${xhr.status}`, 'error');
             }
