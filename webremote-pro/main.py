@@ -27,18 +27,60 @@ class WebRemoteHandler(http.server.SimpleHTTPRequestHandler):
         if parsed_path.path.startswith('/api/'):
             content_length = int(self.headers.get('Content-Length', 0))
             post_data = self.rfile.read(content_length) if content_length > 0 else b''
-            try:
-                data = json.loads(post_data.decode('utf-8')) if post_data else {}
-            except json.JSONDecodeError:
-                data = {}
-
-            response = self.handle_api(parsed_path.path, data)
+            
+            if parsed_path.path == '/api/files/upload':
+                response = self.handle_upload(parsed_path, post_data)
+            else:
+                try:
+                    data = json.loads(post_data.decode('utf-8')) if post_data else {}
+                except json.JSONDecodeError:
+                    data = {}
+                response = self.handle_api(parsed_path.path, data)
+                
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(json.dumps(response).encode('utf-8'))
         else:
             self.send_error(404, "Not Found")
+
+    def handle_upload(self, parsed_path, post_data):
+        try:
+            query = urllib.parse.parse_qs(parsed_path.query)
+            dir_rel_path = query.get('dir', ['Downloads'])[0]
+            root_dir = os.path.expanduser('~')
+            target_dir = os.path.abspath(os.path.join(root_dir, dir_rel_path))
+            
+            if not target_dir.startswith(root_dir):
+                return {"status": "error", "message": "Access Denied"}
+                
+            os.makedirs(target_dir, exist_ok=True)
+            
+            content_type = self.headers.get('Content-Type', '')
+            import email.parser
+            import email.policy
+            
+            msg_bytes = f"Content-Type: {content_type}\r\n\r\n".encode('utf-8') + post_data
+            msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(msg_bytes)
+            
+            if not msg.is_multipart():
+                return {"status": "error", "message": "Not a multipart request"}
+                
+            uploaded_count = 0
+            for part in msg.iter_parts():
+                filename = part.get_filename()
+                if filename:
+                    file_content = part.get_payload(decode=True)
+                    dest_path = os.path.join(target_dir, filename)
+                    if not os.path.abspath(dest_path).startswith(target_dir):
+                        continue
+                    with open(dest_path, 'wb') as f:
+                        f.write(file_content)
+                    uploaded_count += 1
+                    
+            return {"status": "ok", "message": f"Uploaded {uploaded_count} files successfully"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
 
     def handle_api(self, path, data):
         env = os.environ.copy()
@@ -90,6 +132,40 @@ class WebRemoteHandler(http.server.SimpleHTTPRequestHandler):
                 subprocess.run(['ydotool', 'type', text], env=env)
             return {"status": "ok"}
 
+        elif path == '/api/keyboard/shortcut':
+            keys = data.get('keys', [])
+            key_map = {
+                'enter': '28',
+                'backspace': '14',
+                'space': '57',
+                'esc': '1',
+                'tab': '15',
+                'super': '125',
+                'q': '16',
+                'd': '32',
+                'e': '18',
+                'b': '48',
+                's': '31',
+                'f': '33',
+                'return': '28',
+                'shift': '42',
+                'ctrl': '29',
+                'alt': '56'
+            }
+            args = []
+            for k in keys:
+                code = key_map.get(k.lower())
+                if code:
+                    args.append(f"{code}:1")
+            for k in reversed(keys):
+                code = key_map.get(k.lower())
+                if code:
+                    args.append(f"{code}:0")
+            if args:
+                subprocess.run(['ydotool', 'key'] + args, env=env)
+                return {"status": "ok"}
+            return {"status": "error", "message": "No valid keys"}
+
         elif path == '/api/media/control':
             action = data.get('action', '')
             key_map = {
@@ -109,7 +185,6 @@ class WebRemoteHandler(http.server.SimpleHTTPRequestHandler):
         elif path == '/api/system/control':
             action = data.get('action', '')
             if action == 'lock':
-                # Attempt to lock the session using standard methods
                 subprocess.run(['loginctl', 'lock-session'])
                 return {"status": "ok"}
             elif action == 'suspend':
@@ -130,11 +205,96 @@ class WebRemoteHandler(http.server.SimpleHTTPRequestHandler):
                 vol_out = "Unknown"
             return {"status": "ok", "volume": vol_out}
 
+        elif path == '/api/files/list':
+            dir_rel_path = data.get('path', 'Downloads')
+            root_dir = os.path.expanduser('~')
+            target_dir = os.path.abspath(os.path.join(root_dir, dir_rel_path))
+            
+            if not target_dir.startswith(root_dir):
+                return {"status": "error", "message": "Access Denied"}
+                
+            if not os.path.exists(target_dir):
+                if dir_rel_path == 'Downloads':
+                    os.makedirs(target_dir, exist_ok=True)
+                else:
+                    return {"status": "error", "message": "Directory does not exist"}
+                    
+            items = []
+            try:
+                for name in os.listdir(target_dir):
+                    if name.startswith('.'):
+                        continue
+                    full_path = os.path.join(target_dir, name)
+                    rel_path = os.path.relpath(full_path, root_dir)
+                    is_dir = os.path.isdir(full_path)
+                    
+                    size = 0
+                    if not is_dir:
+                        size = os.path.getsize(full_path)
+                        
+                    mtime = os.path.getmtime(full_path)
+                    
+                    items.append({
+                        "name": name,
+                        "path": rel_path,
+                        "is_dir": is_dir,
+                        "size": size,
+                        "modified": mtime
+                    })
+                items.sort(key=lambda x: (not x['is_dir'], x['name'].lower()))
+                return {"status": "ok", "path": dir_rel_path, "items": items}
+            except Exception as e:
+                return {"status": "error", "message": str(e)}
+
+        elif path == '/api/files/delete':
+            file_rel_path = data.get('path', '')
+            root_dir = os.path.expanduser('~')
+            target_path = os.path.abspath(os.path.join(root_dir, file_rel_path))
+            
+            if not target_path.startswith(root_dir) or target_path == root_dir:
+                return {"status": "error", "message": "Access Denied"}
+                
+            if not os.path.exists(target_path):
+                return {"status": "error", "message": "File or folder does not exist"}
+                
+            try:
+                if os.path.isdir(target_path):
+                    import shutil
+                    shutil.rmtree(target_path)
+                else:
+                    os.remove(target_path)
+                return {"status": "ok", "message": "Deleted successfully"}
+            except Exception as e:
+                return {"status": "error", "message": str(e)}
+
         return {"status": "error", "message": "Unknown API path"}
 
     def do_GET(self):
         parsed_path = urllib.parse.urlparse(self.path)
-        if parsed_path.path == '/':
+        if parsed_path.path == '/api/files/download':
+            query = urllib.parse.parse_qs(parsed_path.query)
+            file_rel_path = query.get('file', [''])[0]
+            
+            root_dir = os.path.expanduser('~')
+            abs_path = os.path.abspath(os.path.join(root_dir, file_rel_path))
+            if not abs_path.startswith(root_dir) or not os.path.exists(abs_path) or os.path.isdir(abs_path):
+                self.send_error(403, "Access Denied or Not Found")
+                return
+            
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Disposition', f'attachment; filename="{os.path.basename(abs_path)}"')
+                self.send_header('Content-Length', str(os.path.getsize(abs_path)))
+                self.end_headers()
+                with open(abs_path, 'rb') as f:
+                    while chunk := f.read(64 * 1024):
+                        self.wfile.write(chunk)
+            except Exception as e:
+                self.send_error(500, f"Error sending file: {str(e)}")
+            return
+            
+        elif parsed_path.path == '/':
             self.path = '/index.html'
         return super().do_GET()
 

@@ -285,16 +285,298 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // --- Desktop Shortcuts ---
+    const desktopShortcuts = {
+        'btn-shortcut-quit': ['super', 'q'],
+        'btn-shortcut-search': ['super', 'd'],
+        'btn-shortcut-terminal': ['super', 'return'],
+        'btn-shortcut-files': ['super', 'e'],
+        'btn-shortcut-browser': ['super', 'b'],
+        'btn-shortcut-float': ['super', 's']
+    };
+
+    Object.entries(desktopShortcuts).forEach(([btnId, keys]) => {
+        const btn = document.getElementById(btnId);
+        if (btn) {
+            btn.addEventListener('click', () => {
+                vibrate(15);
+                sendCommand('/api/keyboard/shortcut', { keys });
+            });
+        }
+    });
+
+    // --- File Manager / Sharing ---
+    let currentFilesPath = 'Downloads';
+    const filesBreadcrumbs = document.getElementById('files-breadcrumbs');
+    const fileList = document.getElementById('file-list');
+    const fileListEmpty = document.getElementById('file-list-empty');
+    const btnFilesRefresh = document.getElementById('btn-files-refresh');
+    const fileUploadInput = document.getElementById('file-upload-input');
+    const fileDropZone = document.getElementById('file-drop-zone');
+    const uploadProgressContainer = document.getElementById('upload-progress-container');
+    const uploadProgressText = document.getElementById('upload-progress-text');
+    const uploadProgressPercent = document.getElementById('upload-progress-percent');
+    const uploadProgressFill = document.getElementById('upload-progress-fill');
+
+    function formatBytes(bytes) {
+        if (bytes === 0) return '0 Bytes';
+        const k = 1024;
+        const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    }
+
+    function getFileIcon(item) {
+        if (item.is_dir) return 'folder';
+        const ext = item.name.split('.').pop().toLowerCase();
+        if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) return 'image';
+        if (['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv'].includes(ext)) return 'video_file';
+        if (['mp3', 'wav', 'flac', 'ogg', 'm4a'].includes(ext)) return 'audio_file';
+        if (['pdf', 'epub'].includes(ext)) return 'picture_as_pdf';
+        if (['txt', 'md', 'json', 'xml', 'html', 'css', 'js', 'py', 'sh'].includes(ext)) return 'description';
+        if (['zip', 'tar', 'gz', 'rar', '7z'].includes(ext)) return 'folder_zip';
+        return 'insert_drive_file';
+    }
+
+    async function loadFiles(path) {
+        currentFilesPath = path;
+        updateBreadcrumbs(path);
+        
+        const res = await sendCommand('/api/files/list', { path });
+        if (res && res.status === 'ok') {
+            fileList.innerHTML = '';
+            const items = res.items || [];
+            
+            if (items.length === 0) {
+                fileListEmpty.style.display = 'flex';
+            } else {
+                fileListEmpty.style.display = 'none';
+                items.forEach(item => {
+                    const li = document.createElement('li');
+                    li.className = 'file-item';
+                    
+                    const iconName = getFileIcon(item);
+                    const iconClass = item.is_dir ? 'dir' : 'file';
+                    const sizeStr = item.is_dir ? 'Folder' : formatBytes(item.size);
+                    const dateStr = new Date(item.modified * 1000).toLocaleDateString(undefined, {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit'
+                    });
+
+                    li.innerHTML = `
+                        <div class="file-info-col">
+                            <span class="material-symbols-outlined file-icon ${iconClass}">${iconName}</span>
+                            <div class="file-details">
+                                <span class="file-name">${item.name}</span>
+                                <span class="file-meta"><span>${sizeStr}</span> • <span>${dateStr}</span></span>
+                            </div>
+                        </div>
+                        <div class="file-actions-col">
+                            ${!item.is_dir ? `
+                                <button class="btn btn-file-action download" title="Download">
+                                    <span class="material-symbols-outlined">download</span>
+                                </button>
+                            ` : ''}
+                            <button class="btn btn-file-action delete" title="Delete">
+                                <span class="material-symbols-outlined">delete</span>
+                            </button>
+                        </div>
+                    `;
+
+                    // Bind item click
+                    const infoCol = li.querySelector('.file-info-col');
+                    infoCol.addEventListener('click', () => {
+                        vibrate(10);
+                        if (item.is_dir) {
+                            loadFiles(item.path);
+                        } else {
+                            downloadFile(item.path);
+                        }
+                    });
+
+                    // Bind download action
+                    if (!item.is_dir) {
+                        li.querySelector('.download').addEventListener('click', (e) => {
+                            e.stopPropagation();
+                            vibrate(12);
+                            downloadFile(item.path);
+                        });
+                    }
+
+                    // Bind delete action
+                    li.querySelector('.delete').addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        vibrate(25);
+                        if (confirm(`Are you sure you want to delete ${item.name}?`)) {
+                            deleteItem(item.path);
+                        }
+                    });
+
+                    fileList.appendChild(li);
+                });
+            }
+        } else {
+            console.error('Failed to load files:', res ? res.message : 'No response');
+        }
+    }
+
+    function updateBreadcrumbs(path) {
+        filesBreadcrumbs.innerHTML = '';
+        
+        const homeSpan = document.createElement('span');
+        homeSpan.className = 'breadcrumb-item';
+        homeSpan.textContent = 'Home';
+        homeSpan.addEventListener('click', () => {
+            vibrate(8);
+            loadFiles('');
+        });
+        filesBreadcrumbs.appendChild(homeSpan);
+        
+        if (!path || path === '.' || path === '') {
+            homeSpan.className = 'breadcrumb-item active';
+            return;
+        }
+
+        const parts = path.split('/');
+        let accumulatedPath = '';
+        
+        parts.forEach((part, index) => {
+            if (!part) return;
+            
+            const separator = document.createElement('span');
+            separator.className = 'breadcrumb-separator';
+            separator.textContent = ' > ';
+            filesBreadcrumbs.appendChild(separator);
+            
+            accumulatedPath = accumulatedPath ? `${accumulatedPath}/${part}` : part;
+            const itemSpan = document.createElement('span');
+            itemSpan.className = 'breadcrumb-item';
+            itemSpan.textContent = part;
+            
+            if (index === parts.length - 1) {
+                itemSpan.className = 'breadcrumb-item active';
+            } else {
+                const targetPath = accumulatedPath;
+                itemSpan.addEventListener('click', () => {
+                    vibrate(8);
+                    loadFiles(targetPath);
+                });
+            }
+            filesBreadcrumbs.appendChild(itemSpan);
+        });
+    }
+
+    function downloadFile(filePath) {
+        const url = `/api/files/download?file=${encodeURIComponent(filePath)}`;
+        window.open(url, '_blank');
+    }
+
+    async function deleteItem(filePath) {
+        const res = await sendCommand('/api/files/delete', { path: filePath });
+        if (res && res.status === 'ok') {
+            loadFiles(currentFilesPath);
+        } else {
+            alert('Failed to delete: ' + (res ? res.message : 'Unknown error'));
+        }
+    }
+
+    function uploadFiles(files) {
+        if (files.length === 0) return;
+        
+        const formData = new FormData();
+        for (let i = 0; i < files.length; i++) {
+            formData.append('files', files[i]);
+        }
+
+        uploadProgressContainer.style.display = 'flex';
+        uploadProgressText.textContent = `Uploading ${files.length} file(s)...`;
+        uploadProgressPercent.textContent = '0%';
+        uploadProgressFill.style.width = '0%';
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/files/upload?dir=${encodeURIComponent(currentFilesPath)}`, true);
+
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) {
+                const percentComplete = Math.round((e.loaded / e.total) * 100);
+                uploadProgressPercent.textContent = `${percentComplete}%`;
+                uploadProgressFill.style.width = `${percentComplete}%`;
+            }
+        };
+
+        xhr.onload = () => {
+            uploadProgressContainer.style.display = 'none';
+            if (xhr.status === 200) {
+                const res = JSON.parse(xhr.responseText);
+                if (res.status === 'ok') {
+                    loadFiles(currentFilesPath);
+                } else {
+                    alert('Upload failed: ' + res.message);
+                }
+            } else {
+                alert('Upload failed with server error.');
+            }
+        };
+
+        xhr.onerror = () => {
+            uploadProgressContainer.style.display = 'none';
+            alert('Error making upload request.');
+        };
+
+        xhr.send(formData);
+    }
+
+    btnFilesRefresh.addEventListener('click', () => {
+        vibrate(10);
+        loadFiles(currentFilesPath);
+    });
+
+    fileUploadInput.addEventListener('change', (e) => {
+        uploadFiles(e.target.files);
+    });
+
+    ['dragenter', 'dragover'].forEach(eventName => {
+        fileDropZone.addEventListener(eventName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            fileDropZone.classList.add('file-drop-zone-active');
+        }, false);
+    });
+
+    ['dragleave', 'drop'].forEach(eventName => {
+        fileDropZone.addEventListener(eventName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            fileDropZone.classList.remove('file-drop-zone-active');
+        }, false);
+    });
+
+    fileDropZone.addEventListener('drop', (e) => {
+        const dt = e.dataTransfer;
+        const files = dt.files;
+        uploadFiles(files);
+    }, false);
+
+    // Initialize files tab load on tab selection
+    tabBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            const tabId = btn.getAttribute('data-tab');
+            if (tabId === 'files-tab') {
+                loadFiles(currentFilesPath);
+            }
+        });
+    });
+
     // --- Periodic Status Updates ---
     async function updateStatus() {
         try {
             const res = await sendCommand('/api/status');
             if (res && res.volume) {
-                // Format nicely
                 let vol = res.volume.replace('Volume:', '').trim();
                 volumeLabel.textContent = `Volume: ${vol}`;
                 
-                // Mute state detection
                 const muteBtn = document.getElementById('btn-mute');
                 if (vol.toLowerCase().includes('mute')) {
                     muteBtn.classList.add('active');
@@ -307,7 +589,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    // Auto-update status every 5 seconds
     setInterval(updateStatus, 5000);
     updateStatus();
 });
