@@ -37,10 +37,12 @@ class WebRemoteHandler(http.server.SimpleHTTPRequestHandler):
                     data = {}
                 response = self.handle_api(parsed_path.path, data)
                 
+            response_bytes = json.dumps(response).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(response_bytes)))
             self.end_headers()
-            self.wfile.write(json.dumps(response).encode('utf-8'))
+            self.wfile.write(response_bytes)
         else:
             self.send_error(404, "Not Found")
 
