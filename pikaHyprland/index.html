@@ -62,29 +62,26 @@
 
         async function update() {
             try {
-                // Poll Logs
-                const lr = await fetch(`${API}/logs`);
-                const ld = await lr.json();
-                const newLogs = JSON.stringify(ld.logs);
+                const r = await fetch(`${API}/status`);
+                const d = await r.json();
+                if(d.mic_active !== undefined) updateMic(d.mic_active);
+                const newLogs = JSON.stringify(d.logs);
                 if(newLogs !== lastLog) {
                     const c = document.getElementById('console');
-                    c.innerHTML = ld.logs.map(l => {
+                    c.innerHTML = d.logs.map(l => {
                         const [t, m] = l.split('] ');
                         return `<div class="log-entry"><span class="log-time">${t.slice(1)}</span>${m}</div>`;
                     }).join('');
                     c.scrollTop = c.scrollHeight;
                     lastLog = newLogs;
                 }
-                // Poll Volume
-                const vr = await fetch(`${API}/get_volume`);
-                const vd = await vr.json();
-                const vol = Math.round(vd.volume);
+                const vol = Math.round(d.volume);
                 document.getElementById('vol-val').innerText = vol;
                 document.querySelector('input[type=range]').value = vol;
             } catch(e) {}
         }
 
-        setInterval(update, 1500);
+        setInterval(update, 3000);
         update();
     </script>
 </body>

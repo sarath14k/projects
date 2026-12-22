@@ -13,6 +13,17 @@ else
     echo "❌ Unknown package manager. Please install mpv, zenity, pipewire, and python3 manually."
 fi
 
+# 1b. Persistent virtual camera setup (v4l2loopback) without password prompts
+MODPROBE_BIN=$(command -v modprobe)
+CHMOD_BIN=$(command -v chmod)
+echo "v4l2loopback" | sudo tee /etc/modules-load.d/v4l2loopback.conf > /dev/null
+echo 'options v4l2loopback devices=1 exclusive_caps=1,1,1,1 card_label="MPV Virtual Cam" video_nr=2' | sudo tee /etc/modprobe.d/v4l2loopback.conf > /dev/null
+echo 'KERNEL=="video2", SUBSYSTEM=="video4linux", MODE="0666"' | sudo tee /etc/udev/rules.d/99-mpvshare-cam.rules > /dev/null
+echo "$USER ALL=(ALL) NOPASSWD: $MODPROBE_BIN v4l2loopback *, $CHMOD_BIN 666 /dev/video2" | sudo tee /etc/sudoers.d/mpvshare > /dev/null
+sudo chmod 440 /etc/sudoers.d/mpvshare
+sudo modprobe v4l2loopback || true
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=video4linux || true
+
 # 2. Get Paths
 INSTALL_DIR=$(pwd)
 BRIDGE_PATH="$INSTALL_DIR/mpv_bridge.py"
