@@ -14,7 +14,7 @@ local function toggle_share()
         return
     end
 
-    local script = home .. "/projects/cachy scripts/scripts/mpv-share"
+    local script = "/home/sarath/scripts/mpv/mpv-share"
     utils.subprocess_detached({args = {script, path}})
     mp.osd_message("MPV Share: launching shared player", 2)
 end

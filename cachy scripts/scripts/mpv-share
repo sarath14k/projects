@@ -1,184 +1,143 @@
 #!/usr/bin/env bash
+# MPV Share - Video sharing with v4l2loopback
+# Usage: mpv-share <video-file>
+
 set -euo pipefail
 
-usage() {
+if [ ${#} -lt 1 ] || [ -z "${1:-}" ] || [ ! -f "$1" ]; then
     echo "Usage: $0 <video-file>" >&2
-}
-
-if [ "$#" -lt 1 ] || [ -z "${1:-}" ] || [ ! -f "$1" ]; then
-    usage
     exit 1
 fi
-VIDEO_FILE="$1"
 
+VIDEO="$1"
+
+# Verify dependencies
 for cmd in v4l2-ctl pactl mpv hyprctl jq wf-recorder slurp; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "Error: required command not found: $cmd" >&2
-        exit 1
-    fi
+    command -v "$cmd" >/dev/null 2>&1 || {
+        echo "Error: $cmd not found" >&2; exit 1
+    }
 done
 
-LOG_FILE="${XDG_RUNTIME_DIR:-/tmp}/mpv-share-wf.log"
-printf -- '--- Starting MPV Share at %s ---\n' "$(date)" > "$LOG_FILE"
+LOG="${XDG_RUNTIME_DIR:-/tmp}/mpv-share-wf.log"
+echo "--- MPV Share at $(date) ---" > "$LOG"
 
+# v4l2loopback cap check
 check_caps() {
-    local caps
     [ -r /sys/module/v4l2loopback/parameters/exclusive_caps ] || return 1
-    IFS=, read -r -a caps < /sys/module/v4l2loopback/parameters/exclusive_caps || true
+    local caps; IFS=, read -r -a caps < /sys/module/v4l2loopback/parameters/exclusive_caps || true
     [ "${caps[2]:-}" = "1" ] || [ "${caps[2]:-}" = "Y" ]
 }
 
 find_device() {
     v4l2-ctl --list-devices 2>/dev/null |
-        grep -A 1 "MPV Virtual Cam" |
-        grep -m 1 "/dev/video" |
-        awk '{print $1}' || true
+        grep -A1 "MPV Virtual Cam" | grep "/dev/video" | awk '{print $1}' || true
 }
 
 DEVICE="$(find_device)"
 if [ -z "$DEVICE" ] || ! check_caps; then
-    echo "Initializing v4l2loopback module (exclusive_caps=1 for device 2)..."
+    echo "Initializing v4l2loopback..."
     sudo modprobe -r v4l2loopback 2>/dev/null || true
-
     if lsmod | grep -q '^v4l2loopback'; then
-        echo "Warning: v4l2loopback is busy and could not be reloaded." >&2
-        echo "Close browsers and try again, or reboot." >&2
+        echo "Warning: v4l2loopback busy; close browsers/reboot" >&2
     else
-        if ! sudo modprobe v4l2loopback devices=1 exclusive_caps=1,1,1,1 card_label="MPV Virtual Cam" video_nr=2; then
-            echo "Error: failed to load v4l2loopback." >&2
-            exit 1
-        fi
+        sudo modprobe v4l2loopback devices=1 exclusive_caps=1,1,1,1 \
+            card_label="MPV Virtual Cam" video_nr=2 2>/dev/null || {
+            echo "Error: failed to load v4l2loopback" >&2; exit 1
+        }
         sleep 1
     fi
-
     DEVICE="$(find_device)"
 fi
 
-if [ -z "$DEVICE" ]; then
-    echo "Error: MPV Virtual Cam device not found." >&2
-    exit 1
-fi
+[ -z "$DEVICE" ] && {
+    echo "Error: MPV Virtual Cam not found" >&2; exit 1
+}
 
+# Ensure writable
 if [ ! -w "$DEVICE" ]; then
     sudo chgrp video "$DEVICE" 2>/dev/null || true
     sudo chmod 660 "$DEVICE" 2>/dev/null || true
-    if [ ! -w "$DEVICE" ]; then
-        echo "Error: $DEVICE is not writable." >&2
-        exit 1
-    fi
+    [ ! -w "$DEVICE" ] && {
+        echo "Error: $DEVICE not writable" >&2; exit 1
+    }
 fi
 
-MPVPID=""
-WFPID=""
-REMAP_ID=""
-
+# Cleanup on exit/errors
+MPVPID=""; WFPID=""; REMAP_ID=""
 cleanup() {
     local rc=$?
     trap - EXIT INT TERM
-    echo -e "\nStopping streams..."
-    if [ -n "$WFPID" ]; then
-        kill "$WFPID" 2>/dev/null || true
-    fi
-    if [ -n "$MPVPID" ]; then
-        kill "$MPVPID" 2>/dev/null || true
-    fi
-    if [ -n "$REMAP_ID" ]; then
-        pactl unload-module "$REMAP_ID" 2>/dev/null || true
-    fi
+    [ -n "$WFPID" ] && kill "$WFPID" 2>/dev/null || true
+    [ -n "$MPVPID" ] && kill "$MPVPID" 2>/dev/null || true
+    [ -n "$REMAP_ID" ] && pactl unload-module "$REMAP_ID" 2>/dev/null || true
     exit "$rc"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
-echo "Setting up audio routing..."
-while read -r id; do
-    [ -n "$id" ] || continue
-    pactl unload-module "$id" 2>/dev/null || true
-done < <(pactl list modules short 2>/dev/null | awk '$2 == "module-remap-source" && index($0, "source_name=MPV_Share_Audio") {print $1}')
+# Audio setup - unload existing remap modules
+while read -r mid; do
+    [ -n "$mid" ] && pactl unload-module "$mid" 2>/dev/null || true
+done < <(pactl list modules short 2>/dev/null |
+    awk '$2=="module-remap-source" && index($0,"source_name=MPV_Share_Audio"){print $1}')
 
+# Create virtual microphone
 DEFAULT_SINK="$(pactl get-default-sink 2>/dev/null || true)"
-if [ -z "$DEFAULT_SINK" ]; then
-    echo "Error: no default audio sink is available." >&2
-    exit 1
-fi
+[ -z "$DEFAULT_SINK" ] && {
+    echo "Error: no default audio sink" >&2; exit 1
+}
 if ! REMAP_ID="$(pactl load-module module-remap-source \
     master="${DEFAULT_SINK}.monitor" \
     source_name=MPV_Share_Audio \
     source_properties=device.description="MPV_Share_Audio")"; then
-    echo "Error: failed to create virtual microphone from $DEFAULT_SINK." >&2
-    exit 1
+    echo "Error: failed to create virtual mic" >&2; exit 1
 fi
-if ! [[ "$REMAP_ID" =~ ^[0-9]+$ ]]; then
-    echo "Error: failed to create virtual microphone: $REMAP_ID" >&2
-    REMAP_ID=""
-    exit 1
-fi
+[[ "$REMAP_ID" =~ ^[0-9]+$ ]] || {
+    echo "Error: invalid module id: $REMAP_ID" >&2; exit 1
+}
 
-echo "Starting mpv player..."
-mpv --title="MPV Share" \
-    --geometry=1280x720 \
-    --ontop \
-    -- "$VIDEO_FILE" &
+# Launch mpv
+mpv --title="MPV Share" --geometry=1280x720 --ontop -- "$VIDEO" &
 MPVPID=$!
 
-GEOM=""
+# Wait for mpv window
 for _ in {1..50}; do
-    if ! kill -0 "$MPVPID" 2>/dev/null; then
-        echo "Error: mpv exited before its window appeared." >&2
-        wait "$MPVPID" 2>/dev/null || true
-        exit 1
-    fi
+    kill -0 "$MPVPID" 2>/dev/null || {
+        echo "mpv exited prematurely" >&2; wait "$MPVPID" 2>/dev/null; exit 1
+    }
     GEOM="$(hyprctl clients -j 2>/dev/null |
-        jq -r '.[] | select(.title == "MPV Share") | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"' 2>/dev/null |
-        head -n 1 || true)"
-    if [ -n "$GEOM" ] && [ "$GEOM" != "null,null 0x0" ]; then
-        break
-    fi
+        jq -r '.[] | select(.title=="MPV Share") | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"' 2>/dev/null | head -n1 || true)"
+    [ -n "$GEOM" ] && [ "$GEOM" != "null,null 0x0" ] && break
     sleep 0.1
 done
 
-if [ -z "$GEOM" ] || [ "$GEOM" = "null,null 0x0" ]; then
-    echo "Warning: could not auto-detect mpv window. Using manual selection (slurp)..." >&2
-    if ! GEOM="$(slurp 2>/dev/null)" || [ -z "$GEOM" ]; then
-        echo "Selection cancelled." >&2
-        exit 0
-    fi
-fi
+[ -z "$GEOM" ] || [ "$GEOM" = "null,null 0x0" ] && {
+    echo "Warning: auto-detect failed; using slurp" >&2
+    [ -z "$GEOM" ] && GEOM="$(slurp 2>/dev/null)" || { echo "cancelled" >&2; exit 0; }
+}
 
+# Parse geometry
 if [[ ! "$GEOM" =~ ^(-?[0-9]+),(-?[0-9]+)[[:space:]]+([0-9]+)x([0-9]+)$ ]]; then
-    echo "Error: invalid capture geometry: $GEOM" >&2
-    exit 1
+    echo "Error: invalid geometry: $GEOM" >&2; exit 1
 fi
-X="${BASH_REMATCH[1]}"
-Y="${BASH_REMATCH[2]}"
-W=$((BASH_REMATCH[3] / 2 * 2))
-H=$((BASH_REMATCH[4] / 2 * 2))
-if (( W < 2 || H < 2 )); then
-    echo "Error: capture region is too small: ${W}x${H}" >&2
-    exit 1
-fi
+X="${BASH_REMATCH[1]}"; Y="${BASH_REMATCH[2]}"
+W=$(( BASH_REMATCH[3] / 2 * 2 )); H=$(( BASH_REMATCH[4] / 2 * 2 ))
+[ "$W" -lt 2 ] && W=2; [ "$H" -lt 2 ] && H=2
 GEOM="${X},${Y} ${W}x${H}"
 
-echo "Capturing region: $GEOM to $DEVICE"
-echo "Format: rawvideo (YUV420P)"
-
-wf-recorder -r 30 --geometry "$GEOM" -c rawvideo --pixel-format yuv420p -m v4l2 -f "$DEVICE" >> "$LOG_FILE" 2>&1 &
+echo "Capturing: $GEOM to $DEVICE (rawvideo YUV420P)"
+wf-recorder -r 30 --geometry "$GEOM" -c rawvideo --pixel-format yuv420p -m v4l2 -f "$DEVICE" >> "$LOG" 2>&1 &
 WFPID=$!
 sleep 0.3
-if ! kill -0 "$WFPID" 2>/dev/null; then
-    wait "$WFPID" 2>/dev/null || true
-    echo "Error: wf-recorder exited immediately; see $LOG_FILE" >&2
-    exit 1
-fi
+kill -0 "$WFPID" 2>/dev/null || {
+    echo "wf-recorder exited immediately; see $LOG" >&2; exit 1
+}
 
-echo ""
-echo "=========================================="
+echo "========================================"
 echo "MPV Share is running!"
-echo "=========================================="
-echo "1. Restart your browser if camera is missing"
+echo "========================================"
+echo "1. Restart browser if camera missing"
 echo "2. Select 'MPV Virtual Cam' in settings"
-echo "3. Press Ctrl+C here to stop"
-echo "=========================================="
+echo "3. Ctrl+C to stop"
+echo "========================================"
 
 wait "$MPVPID"

@@ -1,74 +1,56 @@
 #!/usr/bin/env bash
+# MPV Share Audio - Setup virtual mic for Google Meet
+# Run from within mpv via Ctrl+Shift+S
+
 set -euo pipefail
 
-echo "=========================================="
 echo "MPV Share Audio Setup"
-echo "=========================================="
-echo ""
 
 REMAP_ID=""
 
+# Cleanup on exit
 cleanup() {
     trap - EXIT INT TERM
-    if [[ "${REMAP_ID:-}" =~ ^[0-9]+$ ]]; then
-        echo ""
+    [ -n "${REMAP_ID:-}" ] && [ "${REMAP_ID:-}" =~ ^[0-9]+$ ] && {
         echo "Stopping audio sharing..."
         pactl unload-module "$REMAP_ID" 2>/dev/null || true
-    fi
+    }
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap cleanup EXIT INT TERM
 
-echo "Refreshing audio sharing setup..."
-while read -r id; do
-    [ -n "$id" ] || continue
-    echo "Unloading existing module ID: $id"
-    pactl unload-module "$id" 2>/dev/null || true
+# Unload existing remap modules
+while read -r mid; do
+    [ -n "$mid" ] && pactl unload-module "$mid" 2>/dev/null || true
 done < <(pactl list modules short 2>/dev/null |
-    awk '$2 == "module-remap-source" && index($0, "source_name=MPV_Share_Audio") {print $1}')
+    awk '$2=="module-remap-source" && index($0,"source_name=MPV_Share_Audio"){print $1}')
 
+# Get default sink
 DEFAULT_SINK="$(pactl get-default-sink 2>/dev/null || true)"
-echo "Current audio device (master): $DEFAULT_SINK"
-echo ""
-if [ -z "$DEFAULT_SINK" ]; then
-    echo "✗ No default audio sink is available." >&2
-    exit 1
-fi
+[ -z "$DEFAULT_SINK" ] && {
+    echo "Error: no default audio sink" >&2; exit 1
+}
+echo "Default audio: $DEFAULT_SINK"
 
-echo "Creating virtual microphone tied to: $DEFAULT_SINK"
+# Create virtual microphone
 if ! REMAP_OUT="$(pactl load-module module-remap-source \
     master="${DEFAULT_SINK}.monitor" \
     source_name=MPV_Share_Audio \
     source_properties=device.description="MPV_Share_Audio" 2>&1)"; then
-    echo "✗ Failed to create virtual microphone!" >&2
-    echo "Error: $REMAP_OUT" >&2
-    echo "" >&2
-    echo "Tip: Make sure the device '$DEFAULT_SINK' is active." >&2
-    exit 1
-fi
-
-if [[ ! "$REMAP_OUT" =~ ^[0-9]+$ ]]; then
-    echo "✗ Failed to create virtual microphone!" >&2
-    echo "Error: $REMAP_OUT" >&2
-    exit 1
-fi
+    echo "Error: failed to create virtual mic" >&2; exit 1
+}
+[[ "$REMAP_OUT" =~ ^[0-9]+$ ]] || {
+    echo "Error: invalid module id: $REMAP_OUT" >&2; exit 1
+}
 REMAP_ID="$REMAP_OUT"
 
-echo "✓ Virtual microphone created successfully!"
-echo "  Module ID: $REMAP_ID"
+echo "✓ Virtual microphone created (Module: $REMAP_ID)"
 echo ""
-echo "=========================================="
 echo "✓ READY TO SHARE"
-echo "=========================================="
 echo ""
 echo "In Google Meet:"
-echo "  1. Click microphone dropdown"
-echo "  2. Select 'MPV_Share_Audio'"
-echo "  3. IMPORTANT: Turn OFF 'Noise Cancellation' in Audio Settings"
-echo "     (Otherwise music will be filtered out!)"
+echo "  1. Select 'MPV_Share_Audio' microphone"
+echo "  2. Turn OFF 'Noise Cancellation'"
+echo "  3. Ctrl+Shift+S to refresh if device changes"
 echo ""
-echo "If you swap audio devices (e.g. Bluetooth), just press"
-echo "Ctrl+Shift+S in mpv again to refresh this window."
-echo ""
-read -r -p "KEEP THIS WINDOW OPEN to maintain audio sharing. Press Enter to stop..." _ || true
+# Non-blocking read - just wait for user to press Enter
+read -r -t 300 -p "Keep window open to maintain sharing... " _ || true
