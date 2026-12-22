@@ -19,7 +19,11 @@ MAX_LOGS = 25
 state = {
     "mic_active": True,
     "logs": [],
-    "last_sync": 0
+    "last_sync": 0,
+    "mode": "idle",
+    "links": 0,
+    "sink": None,
+    "source": None
 }
 state_lock = Lock()
 _throttle_state = {}
@@ -109,8 +113,24 @@ class MeetEngine:
         with state_lock:
             logs = list(state["logs"])
             mic_active = state["mic_active"]
+            mode = state["mode"]
+            links = state["links"]
+            sink = state["sink"]
+            source = state["source"]
         volume = self.query_mpv("volume") if os.path.exists(IPC_SOCKET) else 100
-        return {"logs": logs, "mic_active": mic_active, "volume": volume}
+        return {"logs": logs, "mic_active": mic_active, "volume": volume,
+                "mode": mode, "links": links, "sink": sink, "source": source}
+
+    def _remember_plan(self, plan):
+        with state_lock:
+            if plan.get('switches'):
+                state["mode"] = "Switching profile"
+                state["links"] = 0
+            else:
+                state["mode"] = plan.get('mode', '')
+                state["links"] = plan.get('total', 0)
+                state["sink"] = plan.get('sink')
+                state["source"] = plan.get('source')
 
     def set_volume(self, vol):
         try:
@@ -478,6 +498,7 @@ class MeetEngine:
                         continue
                     break
 
+                self._remember_plan(plan)
                 with state_lock:
                     mic_active = state["mic_active"]
 

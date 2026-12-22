@@ -1,34 +1,35 @@
-#!/bin/bash
-# Subtitle Selector v3: THE LIST & PICK EDITION!
+#!/usr/bin/env bash
+set -euo pipefail
 
-VIDEO_PATH="$1"
-LANG="en"
-SUBLIMINAL="$HOME/.local/bin/subliminal"
-DIR=$(dirname "$VIDEO_PATH")
-FILE=$(basename "$VIDEO_PATH")
+usage() {
+    notify-send "Subtitles" "Usage: $0 <video-file>" 2>/dev/null || true
+    exit 1
+}
 
-notify-send -t 2000 "🔍 Fetching List..." "Gathering approximate matches..."
+VIDEO_PATH="${1:-}"
+[ -n "$VIDEO_PATH" ] && [ -f "$VIDEO_PATH" ] || usage
 
-# 1. Fetch the list of subtitles
-# We'll use 'subliminal download' with a trick to get the result list
-# and we'll show them in zenity.
-# Note: Subliminal doesn't have a clean 'list' command for humans, 
-# so we'll try to find common versions by searching for the title.
+LANG_CODE="${SUB_LANG:-en}"
+SUBLIMINAL="${SUBLIMINAL:-$HOME/.local/bin/subliminal}"
+if [ ! -x "$SUBLIMINAL" ]; then
+    notify-send "Subtitles" "subliminal not found: $SUBLIMINAL" 2>/dev/null || true
+    exit 1
+fi
+if ! command -v notify-send >/dev/null 2>&1; then
+    echo "notify-send is required." >&2
+    exit 1
+fi
 
-QUERY=$(zenity --entry --title="Search Subtitles" --text="Type movie name to get a list (e.g. 'Dune'):" --entry-text="$(basename "$VIDEO_PATH" | sed 's/\.[^.]*$//')")
+DIR="$(dirname -- "$VIDEO_PATH")"
+LOG="$(mktemp)"
+trap 'rm -f -- "$LOG"' EXIT
 
-[ -z "$QUERY" ] && exit 0
+notify-send -t 2000 "🔍 Searching..." "Fetching the best subtitle match..." 2>/dev/null || true
 
-notify-send -t 2000 "🔍 Searching..." "Searching for '$QUERY'..."
-
-# We'll try to find the best match and show a few options if possible.
-# Since subliminal is a bit limited in 'listing' without downloading,
-# we will use a more aggressive search.
-
-$SUBLIMINAL download -l "$LANG" -d "$DIR" "$VIDEO_PATH" > /tmp/sub_res.log 2>&1
-
-if grep -q "Downloaded 1 subtitle" /tmp/sub_res.log; then
-    notify-send "✅ Success" "Found and downloaded the best match!"
+if "$SUBLIMINAL" download -l "$LANG_CODE" -d "$DIR" "$VIDEO_PATH" > "$LOG" 2>&1 &&
+    grep -Eq 'Downloaded [1-9][0-9]* subtitle' "$LOG"; then
+    notify-send "✅ Success" "Found and downloaded the best match!" 2>/dev/null || true
 else
-    zenity --error --text="No subtitles found even for '$QUERY'.\n\nTips:\n- Try a simpler name (just 'Dune')\n- Check if you have internet."
+    notify-send -t 4000 "Subtitles" "No subtitle found. Check the file name or your internet connection." 2>/dev/null || true
+    exit 1
 fi
