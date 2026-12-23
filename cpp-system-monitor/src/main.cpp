@@ -1,157 +1,173 @@
+#include "system_monitor.hpp"
+
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <iostream>
-#include <iomanip>
 #include <string>
-#include <fstream>
-#include <iterator>
-#include <sstream>
-#include <optional>
-#include <sys/statvfs.h>
+#include <thread>
+#include <vector>
+#include <unistd.h>
 
-// ========== Struct Definitions (at top) ==========
-struct CpuInfo {
-    std::string model_name;
-    int cores{0};
-    int threads{0};
-    double frequency_mhz{0.0};
-};
+namespace {
 
-struct MemInfo {
-    long total_gb{0};
-    long used_gb{0};
-    double usage_percent{0.0};
-};
+constexpr const char* kVersion = "1.1.0";
 
-struct DiskInfo {
-    std::string mount_point;
-    long total_gb{0};
-    long free_gb{0};
-    double usage_percent{0.0};
-};
+volatile std::sig_atomic_t g_stop = 0;
 
-// ========== Helper: read file ==========
-static std::string readFile(const std::string& path) {
-    std::ifstream t(path);
-    return t.is_open() ? std::string(std::istreambuf_iterator<char>(t), {}) : "";
+void handleSignal(int /*signal*/) {
+    g_stop = 1;
 }
 
-// ========== CpuInfo implementation ==========
-CpuInfo getCpuInfo() {
-    CpuInfo info;
-    std::string content = readFile("/proc/cpuinfo");
-    
-    size_t pos = content.find("model name");
-    if (pos != std::string::npos) {
-        size_t start = content.find(":", pos) + 2;
-        size_t end = content.find("\n", start);
-        if (end != std::string::npos) {
-            info.model_name = content.substr(start, end - start);
-            while (!info.model_name.empty() && 
-                   (info.model_name.front() == ' ' || info.model_name.front() == '\t')) {
-                info.model_name.erase(0, 1);
+struct Options {
+    bool json{false};
+    bool watch{false};
+    double interval{2.0};
+    std::vector<std::string> mounts;
+    bool include_temps{true};
+};
+
+void printUsage(std::ostream& out) {
+    out << "Usage: cpp-system-monitor [OPTIONS]\n"
+        << "\n"
+        << "Show CPU, memory, disk, and GPU temperature information.\n"
+        << "\n"
+        << "Options:\n"
+        << "  --json            Print a single-line JSON snapshot\n"
+        << "  --watch [SEC]     Refresh continuously (default interval: 2 seconds)\n"
+        << "  --disk MOUNT      Report disk usage for MOUNT (repeatable, default: /)\n"
+        << "  --no-temps        Skip temperature sensor scanning\n"
+        << "  -h, --help        Show this help message\n"
+        << "  --version         Show version information\n";
+}
+
+bool startsWith(const std::string& value, const std::string& prefix) {
+    return value.rfind(prefix, 0) == 0;
+}
+
+bool parsePositiveDouble(const std::string& text, double& result) {
+    try {
+        size_t consumed = 0;
+        const double value = std::stod(text, &consumed);
+        if (consumed != text.size() || value <= 0.0) {
+            return false;
+        }
+        result = value;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string collectOutput(const SystemMonitor& monitor, const Options& options) {
+    const CpuInfo cpu = monitor.readCpuInfo();
+    const MemInfo mem = monitor.readMemInfo();
+
+    std::vector<DiskInfo> disks;
+    for (const auto& mount : options.mounts) {
+        if (auto disk = monitor.readDiskInfo(mount)) {
+            disks.push_back(*disk);
+        } else if (!options.watch) {
+            std::cerr << "warning: unable to read disk statistics for " << mount << "\n";
+        }
+    }
+
+    std::vector<GpuTemp> gpus;
+    if (options.include_temps) {
+        gpus = monitor.readGpuTemps();
+    }
+
+    if (options.json) {
+        return formatJson(cpu, mem, disks, gpus);
+    }
+    return formatSummary(cpu, mem, disks, gpus);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options options;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            printUsage(std::cout);
+            return 0;
+        }
+        if (arg == "--version") {
+            std::cout << "cpp-system-monitor " << kVersion << "\n";
+            return 0;
+        }
+        if (arg == "--json") {
+            options.json = true;
+        } else if (arg == "--no-temps") {
+            options.include_temps = false;
+        } else if (arg == "--watch" || startsWith(arg, "--watch=")) {
+            options.watch = true;
+            std::string value;
+            if (startsWith(arg, "--watch=")) {
+                value = arg.substr(8);
+            } else if (i + 1 < argc && argv[i + 1][0] != '-') {
+                value = argv[++i];
             }
-        }
-    }
-    
-    // Count physical cores (unique core2* entries) - simplified
-    info.cores = 0;
-    // Just count processor entries as an approximation
-    // In real code, would check core2* or physical id
-    
-    pos = content.find("cpu MHz");
-    if (pos != std::string::npos) {
-        size_t start = content.find(':', pos);
-        size_t end = content.find('\n', start);
-        if (start != std::string::npos && end != std::string::npos) {
-            // /proc/cpuinfo reports this value per logical CPU; use the first one.
-            info.frequency_mhz = std::stod(content.substr(start + 1, end - start - 1));
-        }
-    }
-    
-    return info;
-}
-
-// ========== MemInfo implementation ==========
-MemInfo getMemInfo() {
-    MemInfo info;
-    std::string content = readFile("/proc/meminfo");
-    
-    long total_kb = 0;
-    long avail_kb = 0;
-
-    size_t pos = content.find("MemTotal:");
-    if (pos != std::string::npos) {
-        size_t start = pos + 9;
-        size_t end = content.find(" kB", pos);
-        if (end != std::string::npos) {
-            total_kb = std::stol(content.substr(start, end - start));
-        }
-    }
-    
-    pos = content.find("MemAvailable:");
-    if (pos != std::string::npos) {
-        size_t start = pos + 13;
-        size_t end = content.find(" kB", pos);
-        if (end != std::string::npos) {
-            avail_kb = std::stol(content.substr(start, end - start));
+            if (!value.empty() &&
+                !parsePositiveDouble(value, options.interval)) {
+                std::cerr << "error: invalid watch interval: " << value << "\n";
+                return 2;
+            }
+        } else if (arg == "--disk") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --disk requires a mount point\n";
+                return 2;
+            }
+            options.mounts.push_back(argv[++i]);
+        } else if (startsWith(arg, "--disk=")) {
+            options.mounts.push_back(arg.substr(7));
+        } else {
+            std::cerr << "error: unknown argument: " << arg << "\n";
+            printUsage(std::cerr);
+            return 2;
         }
     }
 
-    if (total_kb > 0) {
-        // Keep calculations in kB until after subtraction to avoid mixing units.
-        const long used_kb = total_kb > avail_kb ? total_kb - avail_kb : 0;
-        constexpr long kb_per_gb = 1024 * 1024;
-        info.total_gb = total_kb / kb_per_gb;
-        info.used_gb = used_kb / kb_per_gb;
-        info.usage_percent = static_cast<double>(used_kb) * 100.0 / total_kb;
+    if (options.mounts.empty()) {
+        options.mounts.push_back("/");
     }
 
-    return info;
-}
+    SystemMonitor monitor;
 
-// --- DiskInfo implementation ---
-std::optional<DiskInfo> getDiskInfo(const std::string& mount) {
-    DiskInfo info{mount, 0, 0, 0.0};
-    struct statvfs stats {};
-    if (statvfs(mount.c_str(), &stats) != 0) {
-        return std::nullopt;
+    if (!options.watch) {
+        std::cout << collectOutput(monitor, options) << "\n";
+        return 0;
     }
 
-    const long double block_size = stats.f_frsize != 0 ? stats.f_frsize : stats.f_bsize;
-    const long double total_bytes = stats.f_blocks * block_size;
-    const long double free_bytes = stats.f_bavail * block_size;
-    // f_bfree includes reserved blocks; f_bavail is what unprivileged users can use.
-    const long double used_bytes = stats.f_blocks > stats.f_bfree
-        ? (stats.f_blocks - stats.f_bfree) * block_size
-        : 0;
-    constexpr long double bytes_per_gb = 1024.0L * 1024.0L * 1024.0L;
+    std::signal(SIGINT, handleSignal);
+    std::signal(SIGTERM, handleSignal);
 
-    info.total_gb = static_cast<long>(total_bytes / bytes_per_gb);
-    info.free_gb = static_cast<long>(free_bytes / bytes_per_gb);
-    if (total_bytes > 0) {
-        info.usage_percent = static_cast<double>(used_bytes * 100.0L / total_bytes);
+    const bool interactive = isatty(STDOUT_FILENO) != 0;
+    if (interactive) {
+        // Hide the cursor while refreshing; show it again before exiting.
+        std::cout << "\033[?25l";
     }
-    return info;
-}
 
-// --- Main ---
-int main() {
-    CpuInfo cpu = getCpuInfo();
-    MemInfo mem = getMemInfo();
-    auto disk = getDiskInfo("/");
-    
-    std::cout << "▲ System Monitor (C++ Demo)\n";
-    std::cout << "├─ CPU: " << cpu.model_name.substr(0, 30) << "\n";
-    std::cout << "│  Freq: " << std::fixed << std::setprecision(1) << cpu.frequency_mhz << " MHz\n";
-    std::cout << "├─ RAM: " << std::fixed << std::setprecision(1)
-              << mem.used_gb << "/" << mem.total_gb << " GB (" 
-              << mem.usage_percent << "%)\n";
-    if (disk.has_value()) {
-        std::cout << "├─ Disk /: " << disk->total_gb << "G total, "
-                  << disk->free_gb << "G free (" << disk->usage_percent << "%)\n";
-    } else {
-        std::cout << "├─ Disk /: unable to read\n";
+    const auto interval = std::chrono::duration<double>(options.interval);
+    while (g_stop == 0) {
+        if (interactive) {
+            std::cout << "\033[H\033[2J";
+        }
+        std::cout << collectOutput(monitor, options) << "\n" << std::flush;
+        if (g_stop != 0) {
+            break;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + interval;
+        while (g_stop == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
-    std::cout << "└─ Type: " << (sizeof(void*) == 8 ? "64-bit" : "32-bit") << " system\n";
-    
+
+    if (interactive) {
+        std::cout << "\033[?25h";
+    }
     return 0;
 }

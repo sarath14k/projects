@@ -1,15 +1,13 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
-#include <optional>
-#include <sstream>
-#include <iomanip>
 
 struct GpuTemp {
     std::string label;
     std::string sensor;
-    double value;
+    double value{0.0};
     std::string status;
 };
 
@@ -44,3 +42,11 @@ public:
     std::string getSummary() const;
     std::string toJson() const;
 };
+
+// Pure formatting helpers shared by the CLI and tests.
+std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
+                          const std::vector<DiskInfo>& disks,
+                          const std::vector<GpuTemp>& gpus);
+std::string formatJson(const CpuInfo& cpu, const MemInfo& mem,
+                       const std::vector<DiskInfo>& disks,
+                       const std::vector<GpuTemp>& gpus);
