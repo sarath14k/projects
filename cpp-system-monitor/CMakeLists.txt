@@ -41,7 +41,12 @@ if(BUILD_TESTING)
     set(SYSMON_GTEST_MAIN gtest_main)
   endif()
 
-  add_executable(sysmon_tests tests/test_parsers.cpp)
+  add_executable(sysmon_tests
+    tests/test_cpu.cpp
+    tests/test_disk.cpp
+    tests/test_format.cpp
+    tests/test_memory.cpp
+  )
   target_link_libraries(sysmon_tests PRIVATE sysmon_core ${SYSMON_GTEST_MAIN})
   target_compile_options(sysmon_tests PRIVATE -Wall -Wextra -pedantic)
   include(GoogleTest)

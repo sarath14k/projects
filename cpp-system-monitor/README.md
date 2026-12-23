@@ -74,7 +74,8 @@ JSON output (single line):
 - `src/system_monitor.cpp` — `/proc`, `/sys`, `statvfs()` readers and
   text/JSON formatters.
 - `src/main.cpp` — CLI argument parsing, watch loop, signal handling.
-- `tests/test_parsers.cpp` — GoogleTest parser and formatting tests registered with CTest.
+- `tests/test_cpu.cpp`, `tests/test_memory.cpp`, `tests/test_disk.cpp`,
+  `tests/test_format.cpp` — GoogleTest suites registered with CTest.
 
 ## Notes and limitations
 
