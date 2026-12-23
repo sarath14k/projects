@@ -76,7 +76,7 @@ JSON output (single line):
 - `src/system_monitor.cpp` — `/proc` and `statvfs()` readers.
 - `src/temperature.cpp` — `/sys/class/hwmon` temperature scanning.
 - `src/format.cpp` — text summary, JSON output, and JSON escaping.
-- `src/file_utils.hpp/.cpp` — internal file-reading helpers.
+- `include/file_utils.hpp`, `src/file_utils.cpp` — internal file-reading helpers.
 - `src/main.cpp` — CLI argument parsing, watch loop, signal handling.
 - `tests/test_cpu.cpp`, `tests/test_memory.cpp`, `tests/test_disk.cpp`,
   `tests/test_format.cpp` — GoogleTest suites registered with CTest.
