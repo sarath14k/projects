@@ -13,6 +13,3 @@ MemInfo parseMemInfo(const std::string& content);
 
 // Convert statvfs() output for a mount point into DiskInfo.
 DiskInfo diskInfoFromStatvfs(const std::string& mount, const struct statvfs& stats);
-
-// Escape a string for safe inclusion inside a JSON string literal.
-std::string jsonEscape(const std::string& value);

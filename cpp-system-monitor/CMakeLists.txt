@@ -6,8 +6,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(sysmon_core STATIC
-  src/parsers.cpp
+  src/cpu_parser.cpp
+  src/disk_parser.cpp
+  src/file_utils.cpp
+  src/format.cpp
+  src/memory_parser.cpp
   src/system_monitor.cpp
+  src/temperature.cpp
 )
 
 target_include_directories(sysmon_core PUBLIC

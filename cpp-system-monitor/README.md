@@ -67,12 +67,16 @@ JSON output (single line):
 
 ## Project layout
 
-- `include/system_monitor.hpp` — structs, `SystemMonitor` class, formatting API.
+- `include/system_monitor.hpp` — structs, `SystemMonitor` class, formatting and
+  JSON escaping API.
 - `include/sysmon_parsers.hpp` — pure parsing helpers (`parseCpuInfo`,
-  `parseMemInfo`, `diskInfoFromStatvfs`, `jsonEscape`).
-- `src/parsers.cpp` — parsing and escaping implementation.
-- `src/system_monitor.cpp` — `/proc`, `/sys`, `statvfs()` readers and
-  text/JSON formatters.
+  `parseMemInfo`, `diskInfoFromStatvfs`).
+- `src/cpu_parser.cpp`, `src/memory_parser.cpp`, `src/disk_parser.cpp` — pure
+  parser implementations.
+- `src/system_monitor.cpp` — `/proc` and `statvfs()` readers.
+- `src/temperature.cpp` — `/sys/class/hwmon` temperature scanning.
+- `src/format.cpp` — text summary, JSON output, and JSON escaping.
+- `src/file_utils.hpp/.cpp` — internal file-reading helpers.
 - `src/main.cpp` — CLI argument parsing, watch loop, signal handling.
 - `tests/test_cpu.cpp`, `tests/test_memory.cpp`, `tests/test_disk.cpp`,
   `tests/test_format.cpp` — GoogleTest suites registered with CTest.

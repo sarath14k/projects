@@ -50,3 +50,6 @@ std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
 std::string formatJson(const CpuInfo& cpu, const MemInfo& mem,
                        const std::vector<DiskInfo>& disks,
                        const std::vector<GpuTemp>& gpus);
+
+// Escape a string for safe inclusion inside a JSON string literal.
+std::string jsonEscape(const std::string& value);
