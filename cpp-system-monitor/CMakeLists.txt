@@ -23,10 +23,29 @@ target_compile_options(cpp-system-monitor PRIVATE -Wall -Wextra -pedantic)
 
 include(CTest)
 if(BUILD_TESTING)
+  find_package(GTest QUIET)
+  if(TARGET GTest::gtest_main)
+    set(SYSMON_GTEST_MAIN GTest::gtest_main)
+  elseif(TARGET GTest::Main)
+    set(SYSMON_GTEST_MAIN GTest::Main)
+  else()
+    include(FetchContent)
+    set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      googletest
+      GIT_REPOSITORY https://github.com/google/googletest.git
+      GIT_TAG v1.14.0
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(googletest)
+    set(SYSMON_GTEST_MAIN gtest_main)
+  endif()
+
   add_executable(sysmon_tests tests/test_parsers.cpp)
-  target_link_libraries(sysmon_tests PRIVATE sysmon_core)
+  target_link_libraries(sysmon_tests PRIVATE sysmon_core ${SYSMON_GTEST_MAIN})
   target_compile_options(sysmon_tests PRIVATE -Wall -Wextra -pedantic)
-  add_test(NAME sysmon_tests COMMAND sysmon_tests)
+  include(GoogleTest)
+  gtest_discover_tests(sysmon_tests)
 endif()
 
 install(TARGETS cpp-system-monitor DESTINATION /usr/local/bin)

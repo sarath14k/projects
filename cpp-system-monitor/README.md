@@ -13,6 +13,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+The parser tests use GoogleTest. CMake uses an installed GoogleTest package if
+available; otherwise, it fetches the pinned v1.14.0 source during configuration.
+
 Install to `/usr/local/bin` (optional):
 
 ```bash
@@ -71,7 +74,7 @@ JSON output (single line):
 - `src/system_monitor.cpp` — `/proc`, `/sys`, `statvfs()` readers and
   text/JSON formatters.
 - `src/main.cpp` — CLI argument parsing, watch loop, signal handling.
-- `tests/test_parsers.cpp` — dependency-free test binary registered with CTest.
+- `tests/test_parsers.cpp` — GoogleTest parser and formatting tests registered with CTest.
 
 ## Notes and limitations
 
