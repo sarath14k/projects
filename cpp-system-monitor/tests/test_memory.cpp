@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <string>
 
+// Verify kB to GiB conversion and percentage from MemTotal/MemAvailable.
 TEST(MemoryParsing, ReadsTotalsAndCalculatesUsage) {
     const std::string sample =
         "MemTotal:       16384000 kB\n"
@@ -15,6 +16,7 @@ TEST(MemoryParsing, ReadsTotalsAndCalculatesUsage) {
     EXPECT_NEAR(info.usage_percent, 50.0, 0.01);
 }
 
+// Empty meminfo input yields an all-zero snapshot.
 TEST(MemoryParsing, EmptyInputProducesZeroValues) {
     const MemInfo info = parseMemInfo("");
     EXPECT_EQ(info.total_gb, 0);
@@ -22,6 +24,7 @@ TEST(MemoryParsing, EmptyInputProducesZeroValues) {
     EXPECT_NEAR(info.usage_percent, 0.0, 0.01);
 }
 
+// Missing units and non-numeric fields are treated as unavailable.
 TEST(MemoryParsing, MalformedValuesAreIgnored) {
     const MemInfo missing_unit = parseMemInfo("MemTotal: 1048576\n");
     EXPECT_EQ(missing_unit.total_gb, 0);

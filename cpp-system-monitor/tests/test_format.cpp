@@ -5,12 +5,14 @@
 #include <string>
 #include <vector>
 
+// JSON string escaping handles special and control characters.
 TEST(JsonEscape, EscapesQuotesBackslashesNewlinesAndControlCharacters) {
     EXPECT_EQ(jsonEscape("a\"b\\c"), "a\\\"b\\\\c");
     EXPECT_EQ(jsonEscape("line\nbreak"), "line\\nbreak");
     EXPECT_EQ(jsonEscape(std::string(1, '\x01')), "\\u0001");
 }
 
+// JSON output includes all sections and valid object boundaries.
 TEST(FormatJson, IncludesCpuMemoryDiskAndTemperatureFields) {
     CpuInfo cpu{"Test CPU", 6, 12, 3200.0};
     MemInfo mem{16, 8, 50.0};
@@ -28,6 +30,7 @@ TEST(FormatJson, IncludesCpuMemoryDiskAndTemperatureFields) {
     EXPECT_EQ(json.back(), '}');
 }
 
+// Text output renders CPU/disk lines and skips empty temperature lists.
 TEST(FormatSummary, FormatsCpuAndDiskAndOmitsEmptyTemperatures) {
     CpuInfo cpu{"Test CPU", 6, 12, 3200.0};
     MemInfo mem{16, 8, 50.0};

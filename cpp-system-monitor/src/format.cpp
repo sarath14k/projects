@@ -8,8 +8,11 @@
 std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
                           const std::vector<DiskInfo>& disks,
                           const std::vector<GpuTemp>& gpus) {
+    // Each entry in blocks becomes one tree branch; extra lines in a block
+    // are printed as continuation lines beneath that branch.
     std::vector<std::vector<std::string>> blocks;
 
+    // CPU block: model name, frequency, and core counts when known.
     std::vector<std::string> cpu_lines;
     cpu_lines.push_back("CPU: " + (cpu.model_name.empty() ? "unknown" : cpu.model_name));
     {
@@ -24,6 +27,7 @@ std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
     }
     blocks.push_back(cpu_lines);
 
+    // Memory block: used/total GiB and percentage.
     {
         std::ostringstream ram;
         ram << std::fixed << std::setprecision(1)
@@ -32,6 +36,7 @@ std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
         blocks.push_back({ram.str()});
     }
 
+    // One disk block per requested mount point.
     for (const auto& disk : disks) {
         std::ostringstream line;
         line << std::fixed << std::setprecision(1)
@@ -41,6 +46,7 @@ std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
         blocks.push_back({line.str()});
     }
 
+    // One block per temperature sensor, using UTF-8 degree Celsius.
     for (const auto& gpu : gpus) {
         std::ostringstream line;
         line << std::fixed << std::setprecision(1)
@@ -49,9 +55,11 @@ std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
         blocks.push_back({line.str()});
     }
 
+    // Final branch reports the pointer width of the running binary.
     blocks.push_back({"Type: " + std::string(sizeof(void*) == 8 ? "64-bit" : "32-bit") +
                       " system"});
 
+    // Render blocks with Unicode box-drawing prefixes; the last branch closes.
     std::ostringstream out;
     out << "\xE2\x96\xB2 System Monitor\n";
     for (size_t i = 0; i < blocks.size(); ++i) {
@@ -68,16 +76,20 @@ std::string formatSummary(const CpuInfo& cpu, const MemInfo& mem,
 std::string formatJson(const CpuInfo& cpu, const MemInfo& mem,
                        const std::vector<DiskInfo>& disks,
                        const std::vector<GpuTemp>& gpus) {
+    // Emit a compact single-line JSON object with one decimal for doubles.
     std::ostringstream out;
     out << std::fixed << std::setprecision(1);
     out << "{";
+    // CPU object: model string is escaped; counts are integers.
     out << "\"cpu\":{\"model\":\"" << jsonEscape(cpu.model_name)
         << "\",\"cores\":" << cpu.cores
         << ",\"threads\":" << cpu.threads
         << ",\"frequency_mhz\":" << cpu.frequency_mhz << "},";
+    // Memory object.
     out << "\"memory\":{\"total_gb\":" << mem.total_gb
         << ",\"used_gb\":" << mem.used_gb
         << ",\"usage_percent\":" << mem.usage_percent << "},";
+    // Disks array; entries are separated by commas but no trailing comma.
     out << "\"disks\":[";
     for (size_t i = 0; i < disks.size(); ++i) {
         if (i > 0) {
@@ -88,6 +100,7 @@ std::string formatJson(const CpuInfo& cpu, const MemInfo& mem,
             << ",\"free_gb\":" << disks[i].free_gb
             << ",\"usage_percent\":" << disks[i].usage_percent << "}";
     }
+    // Temperature array, using the same comma pattern.
     out << "],\"temperatures\":[";
     for (size_t i = 0; i < gpus.size(); ++i) {
         if (i > 0) {
@@ -103,6 +116,7 @@ std::string formatJson(const CpuInfo& cpu, const MemInfo& mem,
 }
 
 std::string jsonEscape(const std::string& value) {
+    // Walk each byte and emit JSON escape sequences where required.
     std::ostringstream out;
     for (const char ch : value) {
         switch (ch) {
@@ -115,10 +129,12 @@ std::string jsonEscape(const std::string& value) {
             case '\t': out << "\\t"; break;
             default:
                 if (static_cast<unsigned char>(ch) < 0x20) {
+                    // Other control characters use \u00XX form.
                     const char* hex = "0123456789abcdef";
                     const unsigned char byte = static_cast<unsigned char>(ch);
                     out << "\\u00" << hex[byte >> 4] << hex[byte & 0x0f];
                 } else {
+                    // Printable ASCII and UTF-8 bytes pass through unchanged.
                     out << ch;
                 }
                 break;

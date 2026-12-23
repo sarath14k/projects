@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <string>
 
+// Verify model, first-CPU frequency, logical count, and unique core pairs.
 TEST(CpuParsing, ReadsModelFrequencyThreadsAndUniqueCores) {
     const std::string sample =
         "processor\t: 0\n"
@@ -31,6 +32,7 @@ TEST(CpuParsing, ReadsModelFrequencyThreadsAndUniqueCores) {
     EXPECT_EQ(info.cores, 2);
 }
 
+// Without physical/core ids, logical processor count is used as core count.
 TEST(CpuParsing, FallsBackToProcessorCountWhenCoreIdsAreMissing) {
     const std::string sample =
         "processor\t: 0\n"
@@ -43,6 +45,7 @@ TEST(CpuParsing, FallsBackToProcessorCountWhenCoreIdsAreMissing) {
     EXPECT_DOUBLE_EQ(info.frequency_mhz, 0.0);
 }
 
+// The cpu cores field is the fallback when core ids are absent.
 TEST(CpuParsing, FallsBackToCpuCoresFieldWhenCoreIdsAreMissing) {
     const std::string sample =
         "processor\t: 0\n"
@@ -57,6 +60,7 @@ TEST(CpuParsing, FallsBackToCpuCoresFieldWhenCoreIdsAreMissing) {
     EXPECT_EQ(info.threads, 2);
 }
 
+// Invalid numeric fields must not throw or corrupt other parsed values.
 TEST(CpuParsing, MalformedNumbersAreIgnored) {
     const std::string sample =
         "processor\t: 0\n"

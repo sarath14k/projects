@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+// Verify GiB totals, available space, and usage percentage.
 TEST(DiskParsing, ConvertsStatvfsValuesToDiskInfo) {
     struct statvfs stats {};
     stats.f_blocks = 1000000;
@@ -17,6 +18,7 @@ TEST(DiskParsing, ConvertsStatvfsValuesToDiskInfo) {
     EXPECT_NEAR(info.usage_percent, 80.0, 0.01);
 }
 
+// A zero-sized filesystem must report 0% without NaN.
 TEST(DiskParsing, ZeroTotalDoesNotDivideByZero) {
     struct statvfs stats {};
     const DiskInfo info = diskInfoFromStatvfs("/empty", stats);
@@ -26,6 +28,7 @@ TEST(DiskParsing, ZeroTotalDoesNotDivideByZero) {
     EXPECT_NEAR(info.usage_percent, 0.0, 0.01);
 }
 
+// f_bsize is used if f_frsize is zero.
 TEST(DiskParsing, UsesBlockSizeWhenFragmentSizeIsZero) {
     struct statvfs stats {};
     stats.f_blocks = 262144;
