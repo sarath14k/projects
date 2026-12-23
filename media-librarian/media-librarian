@@ -1,0 +1,806 @@
+#!/usr/bin/env python3
+"""media-librarian - a small subtitle/media library scanner and helper for mpv users.
+
+Scans directories for video files, works out which videos already have a
+matching subtitle file next to them, reports videos that are missing subtitles
+(plus suspicious subtitle/video names), optionally records the result in a
+SQLite index and optionally asks the ``subliminal`` CLI to download subtitles.
+
+Python 3 standard library only.
+
+Usage:
+    media-librarian scan PATH [PATH ...] [--json] [--langs en] [--index DB]
+                              [--fetch] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+
+__version__ = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Constants / configuration
+# ---------------------------------------------------------------------------
+
+# File extensions we recognise (compared case-insensitively).
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".flv"}
+SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt", ".sub"}
+
+DEFAULT_LANGS = "en"
+
+# A language token is passed to subliminal as one comma separated argument, but
+# we still validate it so obviously bogus values fail early with a clear error.
+LANG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+# Heuristics for "oddly named" files (copy markers, "(1)", uppercase extensions).
+ODD_COPY_RE = re.compile(r"(?i)(?:^|[\s._-])copy(?:[\s._-]*\d+)?$")
+# Only small numbers such as "(1)" or "[2]" are suspicious; "(2020)" is
+# usually a release year and must not be flagged.
+ODD_NUMBER_RE = re.compile(r"(?:\([1-9]\d?\)|\[[1-9]\d?\])$")
+
+# SQLite schema required for the optional media index.
+INDEX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS media (
+    path TEXT PRIMARY KEY,
+    video_size INTEGER,
+    video_mtime REAL,
+    has_subtitle INTEGER,
+    subtitle_count INTEGER,
+    updated_at REAL
+)
+"""
+
+INDEX_UPSERT_SQL = """
+INSERT INTO media (path, video_size, video_mtime, has_subtitle, subtitle_count, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET
+    video_size = excluded.video_size,
+    video_mtime = excluded.video_mtime,
+    has_subtitle = excluded.has_subtitle,
+    subtitle_count = excluded.subtitle_count,
+    updated_at = excluded.updated_at
+"""
+
+# How much command output to echo when reporting subliminal results.
+OUTPUT_TAIL_CHARS = 2000
+
+
+# ---------------------------------------------------------------------------
+# Data containers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Video:
+    """A discovered video file and the subtitle files matched to it."""
+
+    path: str
+    size: int
+    mtime: float
+    subtitles: list = field(default_factory=list)
+
+    @property
+    def has_subtitle(self) -> bool:
+        return bool(self.subtitles)
+
+
+def new_state() -> dict:
+    """Create the mutable state used while scanning."""
+    return {
+        "videos": {},        # absolute video path -> Video
+        "subtitles": set(),  # absolute subtitle paths discovered anywhere
+        "full_dirs": set(),  # directories that were completely walked
+        "explicit_subs": set(),  # subtitle files passed directly on the CLI
+        "scan_dirs": [],     # directory roots given on the CLI
+        "scan_files": [],    # file roots given on the CLI
+        "errors": [],        # human readable problems; never fatal on their own
+    }
+
+
+# ---------------------------------------------------------------------------
+# File classification and discovery
+# ---------------------------------------------------------------------------
+
+
+def classify(name: str):
+    """Return (kind, stem, extension) for a file name.
+
+    kind is "video", "subtitle" or None. Extension matching is case-insensitive
+    but the returned stem keeps the original spelling so prefix matching stays
+    exact.
+    """
+    stem, ext = os.path.splitext(name)
+    ext = ext.lower()
+    if ext in VIDEO_EXTENSIONS:
+        return "video", stem, ext
+    if ext in SUBTITLE_EXTENSIONS:
+        return "subtitle", stem, ext
+    return None, stem, ext
+
+
+def _add_video(state: dict, path: str) -> None:
+    """Record a regular video file (stat errors are recorded, not raised)."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        state["errors"].append(f"cannot stat {path}: {exc.strerror or exc}")
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    if path not in state["videos"]:
+        state["videos"][path] = Video(path=path, size=st.st_size, mtime=st.st_mtime)
+
+
+def _add_subtitle(state: dict, path: str) -> None:
+    """Record a regular subtitle file (broken symlinks etc. are skipped)."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        state["errors"].append(f"cannot stat {path}: {exc.strerror or exc}")
+        return
+    if stat.S_ISREG(st.st_mode):
+        state["subtitles"].add(path)
+
+
+def _walk_directory(state: dict, root: str) -> None:
+    """Recursively walk *root* without following directory symlinks."""
+    # os.walk reports permission errors through onerror instead of crashing.
+    def onerror(err: OSError) -> None:
+        state["errors"].append(
+            f"cannot read directory {err.filename}: {err.strerror or err}"
+        )
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=onerror, followlinks=False
+    ):
+        # Every directory that is actually listed is considered fully scanned.
+        state["full_dirs"].add(dirpath)
+
+        # Prune symlinked directories explicitly (belt and braces on top of
+        # followlinks=False) and sort so output is deterministic.
+        kept = []
+        for name in sorted(dirnames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+
+        for name in sorted(filenames):
+            kind, _stem, _ext = classify(name)
+            if kind is None:
+                continue
+            full = os.path.join(dirpath, name)
+            if kind == "video":
+                _add_video(state, full)
+            else:
+                _add_subtitle(state, full)
+
+
+def _add_file_root(state: dict, path: str) -> None:
+    """Handle a single file passed directly as a PATH argument."""
+    kind, _stem, _ext = classify(os.path.basename(path))
+    if kind == "video":
+        _add_video(state, path)
+        # Look at sibling subtitles (non-recursive) so that matching still
+        # works when the user points the scanner at one video file.
+        parent = os.path.dirname(path)
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    sub_kind, _s, _e = classify(entry.name)
+                    if sub_kind == "subtitle":
+                        _add_subtitle(state, entry.path)
+        except OSError as exc:
+            state["errors"].append(
+                f"cannot read directory {parent}: {exc.strerror or exc}"
+            )
+    elif kind == "subtitle":
+        _add_subtitle(state, path)
+        state["explicit_subs"].add(path)
+    else:
+        state["errors"].append(f"not a video or subtitle file: {path}")
+
+
+def collect(state: dict, raw_paths: list) -> list:
+    """Discover videos/subtitles for all CLI paths. Returns the absolute roots."""
+    roots = []
+    for raw in raw_paths:
+        path = os.path.abspath(os.path.expanduser(raw))
+        roots.append(path)
+        if os.path.isdir(path):
+            state["scan_dirs"].append(path)
+            _walk_directory(state, path)
+        elif os.path.isfile(path):
+            state["scan_files"].append(path)
+            _add_file_root(state, path)
+        else:
+            state["errors"].append(
+                f"path does not exist or is not a directory/file: {raw}"
+            )
+    return roots
+
+
+# ---------------------------------------------------------------------------
+# Analysis: matching subtitles, mismatches, duplicates, odd names
+# ---------------------------------------------------------------------------
+
+
+def _normalised_stem(path: str) -> str:
+    """Lowercase alphanumeric-only stem, used to spot duplicate videos."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return re.sub(r"[^0-9a-z]+", "", stem.lower())
+
+
+def _looks_odd(path: str) -> bool:
+    """Simple heuristics for suspicious file names."""
+    name = os.path.basename(path)
+    stem, ext = os.path.splitext(name)
+    if name.startswith("."):
+        return True
+    if name != name.strip() or stem != stem.strip():
+        return True
+    if ext != ext.lower():
+        return True
+    if ODD_COPY_RE.search(stem):
+        return True
+    if ODD_NUMBER_RE.search(stem):
+        return True
+    return False
+
+
+def build_report(state: dict, roots: list) -> dict:
+    """Match subtitles to videos and assemble the structured report."""
+    videos = sorted(state["videos"].values(), key=lambda v: v.path)
+
+    # Group subtitle files by directory, then match each video against the
+    # subtitles that sit next to it: a subtitle belongs to a video when its
+    # filename stem starts with the video stem (Movie.srt, Movie.en.srt,
+    # Movie.forced.ass ...).
+    subs_by_dir = {}
+    for sub in state["subtitles"]:
+        subs_by_dir.setdefault(os.path.dirname(sub), []).append(sub)
+    for sub_list in subs_by_dir.values():
+        sub_list.sort()
+
+    matched = set()
+    for video in videos:
+        stem = os.path.splitext(os.path.basename(video.path))[0]
+        for sub in subs_by_dir.get(os.path.dirname(video.path), []):
+            sub_stem = os.path.splitext(os.path.basename(sub))[0]
+            if sub_stem.startswith(stem):
+                video.subtitles.append(sub)
+                matched.add(sub)
+
+    missing = [v.path for v in videos if not v.has_subtitle]
+
+    # Subtitles that match no video. Only subtitles from fully walked
+    # directories (or explicitly passed subtitle files) are considered, so
+    # sibling subtitles peeked at for a single-file scan are not reported as
+    # mismatches.
+    mismatched = sorted(
+        sub
+        for sub in state["subtitles"]
+        if sub not in matched
+        and (
+            os.path.dirname(sub) in state["full_dirs"]
+            or sub in state["explicit_subs"]
+        )
+    )
+
+    # Duplicate candidates: videos in the same directory whose normalised stem
+    # is identical (e.g. Movie.mkv and Movie.mp4).
+    groups = {}
+    for video in videos:
+        key = (os.path.dirname(video.path), _normalised_stem(video.path))
+        if key[1]:  # ignore names that normalise to nothing at all
+            groups.setdefault(key, []).append(video.path)
+    duplicates = sorted(sorted(group) for group in groups.values() if len(group) > 1)
+
+    # Oddly named files among everything we discovered.
+    odd_names = sorted(
+        {p for p in list(state["videos"]) + list(state["subtitles"]) if _looks_odd(p)}
+    )
+
+    video_items = [
+        {
+            "path": v.path,
+            "directory": os.path.dirname(v.path),
+            "size": v.size,
+            "mtime": v.mtime,
+            "has_subtitle": v.has_subtitle,
+            "subtitle_count": len(v.subtitles),
+            "subtitles": list(v.subtitles),
+        }
+        for v in videos
+    ]
+
+    summary = {
+        "video_count": len(videos),
+        "with_subtitles": sum(1 for v in videos if v.has_subtitle),
+        "without_subtitles": len(missing),
+        "subtitle_count": len(state["subtitles"]),
+        "matched_subtitle_count": len(matched),
+        "unmatched_subtitle_count": len(mismatched),
+        "duplicate_group_count": len(duplicates),
+        "odd_name_count": len(odd_names),
+    }
+
+    return {
+        "version": __version__,
+        "roots": list(roots),
+        "summary": summary,
+        "videos": video_items,
+        "missing_subtitles": missing,
+        "mismatched_subtitles": mismatched,
+        "duplicate_candidates": duplicates,
+        "odd_names": odd_names,
+        "index": None,
+        "fetch": None,
+        "errors": state["errors"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optional SQLite index
+# ---------------------------------------------------------------------------
+
+
+def _is_under(path: str, directory: str) -> bool:
+    """True when *path* is inside *directory* (both should be absolute)."""
+    try:
+        return os.path.commonpath([path, directory]) == directory
+    except ValueError:
+        # Different drives / mixed absolute-relative paths.
+        return False
+
+
+def update_index(
+    db_path: str,
+    videos: dict,
+    scan_dirs: list,
+    scan_files: list,
+    now: float | None = None,
+) -> dict:
+    """Create/update the SQLite index for the scanned videos.
+
+    Every scanned video is upserted. Afterwards, rows that belong to one of the
+    scanned roots but whose file no longer exists on disk are removed as stale.
+    Rows for files that still exist but were not part of this scan are kept.
+    """
+    db_abs = os.path.abspath(os.path.expanduser(db_path))
+    parent = os.path.dirname(db_abs)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.isdir(db_abs):
+        raise OSError(f"index path is a directory: {db_abs}")
+
+    timestamp = time.time() if now is None else float(now)
+    ordered = sorted(videos.values(), key=lambda v: v.path)
+    rows = [
+        (
+            v.path,
+            int(v.size),
+            float(v.mtime),
+            int(v.has_subtitle),
+            len(v.subtitles),
+            timestamp,
+        )
+        for v in ordered
+    ]
+
+    conn = sqlite3.connect(db_abs)
+    try:
+        with conn:  # commits on success, rolls back on exception
+            conn.execute(INDEX_SCHEMA)
+            conn.executemany(INDEX_UPSERT_SQL, rows)
+
+            # Safe stale cleanup: only delete DB rows whose file is really gone.
+            current = {v.path for v in ordered}
+            file_roots = set(scan_files)
+            stale = []
+            for (path,) in conn.execute("SELECT path FROM media"):
+                if path in current:
+                    continue
+                belongs = path in file_roots or any(
+                    _is_under(path, directory) for directory in scan_dirs
+                )
+                if belongs and not os.path.exists(path):
+                    stale.append((path,))
+            if stale:
+                conn.executemany("DELETE FROM media WHERE path = ?", stale)
+        return {
+            "path": db_abs,
+            "upserted": len(rows),
+            "removed_stale": len(stale),
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Optional subtitle fetching through subliminal
+# ---------------------------------------------------------------------------
+
+
+def _find_subliminal() -> str | None:
+    """Locate the subliminal CLI: first on PATH, then in ~/.local/bin."""
+    found = shutil.which("subliminal")
+    if found:
+        return found
+    candidate = os.path.join(
+        os.path.expanduser("~"), ".local", "bin", "subliminal"
+    )
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _tail(text: str, limit: int = OUTPUT_TAIL_CHARS) -> str:
+    """Keep only the last *limit* characters of command output."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return "...(truncated)...\n" + text[-limit:]
+
+
+def run_fetch(
+    missing: list,
+    langs: list,
+    dry_run: bool,
+    execute: bool,
+    log,
+    errors: list,
+) -> list:
+    """Plan (and maybe execute) subliminal downloads for videos missing subs.
+
+    *execute* is True only for ``--fetch`` without ``--dry-run``. Commands are
+    passed to subprocess as argument lists (never through a shell), so spaces
+    and unicode in file names are safe. A failing download is reported and the
+    loop continues with the next video.
+    """
+    results = []
+    if not missing:
+        log("Fetch: no videos are missing subtitles; nothing to do.")
+        return results
+
+    exe = _find_subliminal()
+    language_arg = ",".join(langs)
+    mode = "dry run" if dry_run else "fetch"
+    log(f"Fetch ({mode}): {len(missing)} video(s) missing subtitles")
+
+    for video in missing:
+        # Fall back to a readable placeholder when only planning a dry run.
+        argv = [
+            exe or "subliminal",
+            "download",
+            "--language",
+            language_arg,
+            "--",
+            video,
+        ]
+        cmdline = shlex.join(argv)
+        entry = {
+            "video": video,
+            "argv": argv,
+            "command": cmdline,
+            "dry_run": bool(dry_run),
+            "executed": False,
+            "returncode": None,
+            "ok": False,
+        }
+
+        if exe is None and not dry_run:
+            # Real fetch requested but subliminal is unavailable: report each
+            # affected video and carry on (nothing can be executed).
+            message = (
+                "subliminal executable not found in PATH or "
+                "~/.local/bin/subliminal"
+            )
+            entry["error"] = message
+            if message not in errors:
+                errors.append(message)
+            log(f"  skipped (subliminal not found): {cmdline}")
+            results.append(entry)
+            continue
+
+        if not execute:
+            # Dry run (or planning only): print the command, never run it.
+            entry["ok"] = True
+            log(f"  would run: {cmdline}")
+            results.append(entry)
+            continue
+
+        log(f"  running: {cmdline}")
+        try:
+            proc = subprocess.run(
+                argv, check=False, capture_output=True, text=True
+            )
+        except OSError as exc:
+            message = f"failed to start subliminal for {video}: {exc}"
+            entry["error"] = message
+            if message not in errors:
+                errors.append(message)
+            log(f"    FAILED to start: {exc}")
+            results.append(entry)
+            continue
+
+        entry["executed"] = True
+        entry["returncode"] = proc.returncode
+        entry["ok"] = proc.returncode == 0
+        if entry["ok"]:
+            log("    ok (exit 0)")
+        else:
+            log(f"    FAILED (exit {proc.returncode})")
+
+        # Show captured output: stdout when successful, both streams otherwise.
+        outputs = [("stdout", proc.stdout)]
+        if not entry["ok"]:
+            outputs.append(("stderr", proc.stderr))
+        for label, text in outputs:
+            text = (text or "").strip()
+            if not text:
+                continue
+            for line in _tail(text).splitlines():
+                log(f"    {label}: {line}")
+        results.append(entry)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Human readable output
+# ---------------------------------------------------------------------------
+
+
+def format_human(report: dict) -> str:
+    """Render the scan report as plain text."""
+    s = report["summary"]
+    lines = []
+    lines.append(f"Scanned {len(report['roots'])} path(s):")
+    for root in report["roots"]:
+        lines.append(f"  {root}")
+    lines.append("")
+    lines.append(
+        f"Videos: {s['video_count']} "
+        f"(with subtitles: {s['with_subtitles']}, "
+        f"without subtitles: {s['without_subtitles']})"
+    )
+    lines.append(
+        f"Subtitle files: {s['subtitle_count']} "
+        f"(matched: {s['matched_subtitle_count']}, "
+        f"unmatched: {s['unmatched_subtitle_count']})"
+    )
+
+    if s["video_count"] == 0:
+        lines.append("")
+        lines.append("No video files found.")
+
+    if report["missing_subtitles"]:
+        lines.append("")
+        lines.append(f"Videos missing subtitles ({len(report['missing_subtitles'])}):")
+        for path in report["missing_subtitles"]:
+            lines.append(f"  - {path}")
+
+    if report["mismatched_subtitles"]:
+        lines.append("")
+        lines.append(
+            "Potential naming mismatches - subtitle files matching no video "
+            f"({len(report['mismatched_subtitles'])}):"
+        )
+        for path in report["mismatched_subtitles"]:
+            lines.append(f"  - {path}")
+
+    if report["duplicate_candidates"]:
+        lines.append("")
+        lines.append(
+            f"Possible duplicate videos ({len(report['duplicate_candidates'])} group(s)):"
+        )
+        for group in report["duplicate_candidates"]:
+            lines.append("  - " + " | ".join(group))
+
+    if report["odd_names"]:
+        lines.append("")
+        lines.append(f"Oddly named files ({len(report['odd_names'])}):")
+        for path in report["odd_names"]:
+            lines.append(f"  - {path}")
+
+    idx = report["index"]
+    if idx is not None:
+        lines.append("")
+        lines.append(
+            f"SQLite index: {idx['path']} "
+            f"(upserted {idx['upserted']} video(s), "
+            f"removed {idx['removed_stale']} stale)"
+        )
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_langs(value: str) -> list:
+    """Split and validate a comma separated language list (order kept)."""
+    langs = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not LANG_RE.match(part):
+            raise ValueError(f"invalid language code: {part!r}")
+        if part not in langs:
+            langs.append(part)
+    if not langs:
+        raise ValueError(
+            "at least one language is required, e.g. --langs en or --langs en,es"
+        )
+    return langs
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="media-librarian",
+        description=(
+            "Scan a video library, match subtitle files to videos, report "
+            "missing subtitles and optionally fetch them with subliminal."
+        ),
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    scan = subparsers.add_parser(
+        "scan",
+        help="scan paths for videos and subtitles",
+        description=(
+            "Recursively scan directories for video and subtitle files. "
+            "A subtitle matches a video when both are in the same directory "
+            "and the subtitle filename stem starts with the video stem."
+        ),
+    )
+    scan.add_argument(
+        "paths",
+        nargs="+",
+        metavar="PATH",
+        help="directory (searched recursively) or single file to scan",
+    )
+    scan.add_argument(
+        "--json",
+        action="store_true",
+        help="print the report as structured JSON on stdout",
+    )
+    scan.add_argument(
+        "--langs",
+        default=DEFAULT_LANGS,
+        metavar="LANGS",
+        help=(
+            "comma separated language codes for subliminal, e.g. en or en,es "
+            "(default: %(default)s)"
+        ),
+    )
+    scan.add_argument(
+        "--index",
+        metavar="DB",
+        help="create/update a SQLite index at DB with the scanned videos",
+    )
+    scan.add_argument(
+        "--fetch",
+        action="store_true",
+        help=(
+            "run subliminal to download subtitles for videos that have none "
+            "(use with --dry-run to only print the commands)"
+        ),
+    )
+    scan.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "print the subliminal commands that would run without executing "
+            "anything"
+        ),
+    )
+    return parser
+
+
+def _configure_streams() -> None:
+    """Avoid crashes when printing unusual file names to a strict terminal."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _configure_streams()
+
+    if args.command != "scan":  # pragma: no cover - argparse enforces this
+        parser.error(f"unknown command: {args.command}")
+
+    # Validate options before touching the filesystem.
+    try:
+        langs = parse_langs(args.langs)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    # Execution only happens with --fetch and without --dry-run. --dry-run on
+    # its own is a safe way to preview the commands; it never executes them.
+    json_mode = bool(args.json)
+    dry_run = bool(args.dry_run)
+    execute_fetch = bool(args.fetch) and not dry_run
+    plan_fetch = bool(args.fetch) or dry_run
+
+    def log(message: str = "") -> None:
+        # In JSON mode stdout is reserved for the JSON document, so progress
+        # and command output go to stderr instead.
+        print(message, file=sys.stderr if json_mode else sys.stdout)
+
+    # 1. Discover files and analyse them.
+    state = new_state()
+    roots = collect(state, args.paths)
+    report = build_report(state, roots)
+
+    # 2. Optionally persist videos into the SQLite index.
+    if args.index:
+        try:
+            report["index"] = update_index(
+                args.index, state["videos"], state["scan_dirs"], state["scan_files"]
+            )
+        except (sqlite3.Error, OSError) as exc:
+            state["errors"].append(f"cannot update index {args.index}: {exc}")
+
+    # 3. Human mode prints the report first; JSON is printed at the very end.
+    if not json_mode:
+        print(format_human(report))
+
+    # 4. Optionally plan/execute subliminal downloads for missing videos.
+    if plan_fetch:
+        if not json_mode:
+            print()  # blank line between report and fetch section
+        report["fetch"] = run_fetch(
+            report["missing_subtitles"],
+            langs,
+            dry_run=dry_run,
+            execute=execute_fetch,
+            log=log,
+            errors=state["errors"],
+        )
+
+    # 5. De-duplicate errors collected along the way and emit the final output.
+    report["errors"] = list(dict.fromkeys(state["errors"]))
+    if json_mode:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+
+    if report["errors"]:
+        print(f"Errors ({len(report['errors'])}):", file=sys.stderr)
+        for error in report["errors"]:
+            print(f"  - {error}", file=sys.stderr)
+
+    # Exit non-zero when something went wrong: scan/index errors or a failed
+    # fetch attempt. A clean dry run always exits 0.
+    fetch_failed = any(not entry["ok"] for entry in (report["fetch"] or []))
+    return 1 if report["errors"] or fetch_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

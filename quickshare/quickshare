@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+"""quickshare - a quick file share server over Tailscale.
+
+A small, dependency-free (Python 3 standard library only) HTTP file server
+with a browser upload UI and WebDAV support (PUT, DELETE, MKCOL, PROPFIND,
+LOCK/UNLOCK).  Run it on a machine in your tailnet and open the printed URL
+from your phone or laptop.
+"""
+
+import argparse
+import base64
+import binascii
+import email.utils
+import hmac
+import html
+import ipaddress
+import mimetypes
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# Constants / defaults
+# --------------------------------------------------------------------------
+VERSION = "1.0.0"
+DEFAULT_USER = "share"
+DEFAULT_PORT = 8080
+DEFAULT_IDLE_TIMEOUT = 900.0        # seconds (0 disables the idle shutdown)
+DEFAULT_MAX_UPLOAD_MB = 512.0       # 0 means unlimited
+CHUNK_SIZE = 64 * 1024              # streaming chunk size for reads/writes
+ALLOWED_METHODS = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, LOCK, UNLOCK"
+
+
+# --------------------------------------------------------------------------
+# Errors raised while handling requests (carry the HTTP status to send)
+# --------------------------------------------------------------------------
+class PathError(Exception):
+    """Raised when a request path is invalid or tries to escape the root."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class BodyError(Exception):
+    """Raised when a request body is malformed, too large, or unframed."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# --------------------------------------------------------------------------
+# Path handling / URL helpers
+# --------------------------------------------------------------------------
+def resolve_request_path(root, raw_path):
+    """Turn a URL path into (absolute resolved Path, list of path segments).
+
+    Security rules:
+      * raw or percent-decoded NUL bytes are rejected (400),
+      * invalid UTF-8 percent-encoding is rejected (400),
+      * any ".." segment is rejected (403),
+      * the resolved path (symlinks followed) must stay inside ``root`` (403).
+    """
+    if "\x00" in raw_path:
+        raise PathError(400, "NUL byte in path.")
+    try:
+        decoded = urllib.parse.unquote(raw_path, errors="strict")
+    except UnicodeDecodeError:
+        raise PathError(400, "Path is not valid UTF-8.")
+    if "\x00" in decoded:
+        raise PathError(400, "NUL byte in path.")
+
+    # Normalise into non-empty segments; anything named ".." is an escape attempt.
+    parts = []
+    for segment in decoded.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            raise PathError(403, "Path traversal is not allowed.")
+        parts.append(segment)
+
+    # Resolve (following symlinks that already exist) and confine to root.
+    try:
+        target = root.joinpath(*parts).resolve(strict=False)
+    except (OSError, RuntimeError):
+        raise PathError(403, "Invalid path.")
+    if target != root and not target.is_relative_to(root):
+        raise PathError(403, "Path escapes the shared root.")
+    return target, parts
+
+
+def url_for_parts(parts, is_dir):
+    """Build a correctly percent-encoded absolute URL path for a resource."""
+    quoted = "/".join(urllib.parse.quote(part, safe="") for part in parts)
+    href = "/" + quoted
+    if is_dir and quoted:
+        href += "/"
+    return href
+
+
+def is_within_root(root, path):
+    """True when ``path`` (already resolved) is the root or lives below it."""
+    return path == root or path.is_relative_to(root)
+
+
+def display_size(num_bytes):
+    """Human readable size for the HTML directory listing."""
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"
+
+
+def parse_range_header(header, size):
+    """Parse a single ``Range: bytes=...`` header.
+
+    Returns (start, end) inclusive, ``None`` when the header should be ignored
+    (absent, malformed, or a multi-range request), or the string
+    "unsatisfiable" when a 416 response is required.
+    """
+    if not header:
+        return None
+    header = header.strip()
+    if not header.lower().startswith("bytes="):
+        return None
+    spec = header[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return None  # empty / multi-range / malformed -> serve full content
+
+    start_s, _, end_s = spec.partition("-")
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if start_s == "":
+            # Suffix form: bytes=-N (the last N bytes).
+            if not end_s:
+                return None
+            suffix = int(end_s)
+            if suffix <= 0 or size == 0:
+                return "unsatisfiable"
+            return max(0, size - suffix), size - 1
+        start = int(start_s)
+        if start < 0 or start >= size:
+            return "unsatisfiable"
+        if end_s == "":
+            return start, size - 1
+        end = int(end_s)
+        if end < start:
+            return "unsatisfiable"
+        return start, min(end, size - 1)
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Browser UI (directory listing + drag-and-drop upload)
+# --------------------------------------------------------------------------
+_STYLE = """
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         max-width: 900px; margin: 0 auto; padding: 1rem 1rem 3rem; line-height: 1.45; }
+  h1 { font-size: 1.25rem; word-break: break-all; margin: .5rem 0 1rem; }
+  a { color: #2563eb; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid #8884; }
+  th { font-size: .85rem; opacity: .75; font-weight: 600; }
+  td.size { white-space: nowrap; text-align: right; width: 7rem; }
+  .parent { margin-bottom: .75rem; }
+  #drop { margin-top: 1.5rem; padding: 1.25rem; border: 2px dashed #8888;
+          border-radius: .75rem; text-align: center; }
+  #drop.over { background: #2563eb22; border-color: #2563eb; }
+  #drop p { margin: 0 0 .75rem; }
+  button { padding: .45rem .9rem; border-radius: .4rem; border: 1px solid #8888;
+           background: #2563eb; color: #fff; cursor: pointer; font-size: .95rem; }
+  button:disabled { opacity: .6; cursor: default; }
+  #status { margin-top: .75rem; font-size: .9rem; min-height: 1.2em; word-break: break-word; }
+  .hint { font-size: .85rem; opacity: .7; }
+</style>
+"""
+
+_UPLOAD_JS = r"""
+<script>
+(function () {
+  // Upload files one after another with PUT; overwrites are allowed.
+  var drop = document.getElementById('drop');
+  var input = document.getElementById('file-input');
+  var form = document.getElementById('upload-form');
+  var button = document.getElementById('upload-button');
+  var status = document.getElementById('status');
+  var busy = false;
+
+  function basePath() {
+    // Directory URL always ends with a slash so relative names resolve here.
+    return location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
+  }
+
+  async function uploadFiles(files) {
+    if (busy || !files || files.length === 0) { return; }
+    busy = true;
+    button.disabled = true;
+    var failures = 0;
+    for (var i = 0; i < files.length; i++) {
+      var file = files[i];
+      status.textContent = 'Uploading ' + file.name + ' (' + (i + 1) + '/' + files.length + ')...';
+      try {
+        var res = await fetch(basePath() + encodeURIComponent(file.name), {
+          method: 'PUT',
+          body: file,
+          headers: {'Content-Type': 'application/octet-stream'}
+        });
+        if (!res.ok) {
+          var detail = (await res.text()).trim();
+          throw new Error(res.status + ' ' + res.statusText + (detail ? ': ' + detail : ''));
+        }
+      } catch (err) {
+        failures++;
+        status.textContent = 'Failed to upload ' + file.name + ': ' + err.message;
+        busy = false;
+        button.disabled = false;
+        return;  // stop on first failure so the message stays visible
+      }
+    }
+    status.textContent = 'Upload complete. Refreshing...';
+    location.reload();
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    uploadFiles(input.files);
+  });
+
+  // Drag and drop support.
+  ['dragenter', 'dragover'].forEach(function (name) {
+    drop.addEventListener(name, function (ev) {
+      ev.preventDefault();
+      drop.classList.add('over');
+    });
+  });
+  ['dragleave', 'drop'].forEach(function (name) {
+    drop.addEventListener(name, function (ev) {
+      ev.preventDefault();
+      drop.classList.remove('over');
+    });
+  });
+  drop.addEventListener('drop', function (ev) {
+    uploadFiles(ev.dataTransfer.files);
+  });
+})();
+</script>
+"""
+
+
+# --------------------------------------------------------------------------
+# HTTP request handler
+# --------------------------------------------------------------------------
+class QuickShareHandler(BaseHTTPRequestHandler):
+    """Handles one request per connection (Connection: close)."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = f"quickshare/{VERSION}"
+    sys_version = ""
+    server: "QuickShareServer"  # type hint only
+
+    # ---- logging ---------------------------------------------------------
+    def log_message(self, fmt, *args):
+        if getattr(self.server, "quiet", False):
+            return
+        sys.stderr.write("%s - - [%s] %s\n" % (
+            self.address_string(), self.log_date_time_string(), fmt % args))
+
+    # ---- low level response helpers --------------------------------------
+    def _send_bytes(self, status, body=b"", content_type="text/plain; charset=utf-8",
+                    extra_headers=None, head_only=False):
+        """Send a complete (small, in-memory) response and close the connection."""
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        if status not in (204, 304):
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if body and not head_only and status not in (204, 304):
+            self.wfile.write(body)
+
+    def _send_error(self, status, message, extra_headers=None, head_only=False):
+        """Send a plain-text error response."""
+        try:
+            reason = self.responses.get(status, ("Error",))[0]
+        except Exception:
+            reason = "Error"
+        text = f"{status} {reason}\n{message}\n" if message else f"{status} {reason}\n"
+        self._send_bytes(status, text, extra_headers=extra_headers, head_only=head_only)
+
+    # ---- authentication ---------------------------------------------------
+    def _check_auth(self):
+        """HTTP Basic auth with constant-time comparisons (skipped if --public)."""
+        srv = self.server
+        if srv.public:
+            return True
+        ok = False
+        scheme, _, param = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "basic" and param.strip():
+            try:
+                decoded = base64.b64decode(param.strip(), validate=True).decode("utf-8")
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                decoded = ""
+            if ":" in decoded:
+                user, _, password = decoded.partition(":")
+                # Compare both fields unconditionally to avoid leaking which failed.
+                user_ok = hmac.compare_digest(user.encode("utf-8"), srv.user.encode("utf-8"))
+                pass_ok = hmac.compare_digest(password.encode("utf-8"),
+                                              srv.password.encode("utf-8"))
+                ok = user_ok and pass_ok
+        if not ok:
+            self._send_error(401, "Authentication required.",
+                             {"WWW-Authenticate": 'Basic realm="quickshare", charset="UTF-8"'})
+        return ok
+
+    # ---- request body reading (with upload size limit) --------------------
+    def _iter_body(self):
+        """Yield body chunks, enforcing the max upload size.
+
+        Supports Content-Length bodies and chunked transfer encoding.  Raises
+        BodyError(411) when the body has no framing, BodyError(413) when it is
+        too large, BodyError(400) for malformed or truncated bodies.
+        """
+        limit = self.server.max_upload_bytes
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+
+        if "chunked" in transfer_encoding:
+            # --- chunked body ------------------------------------------------
+            total = 0
+            while True:
+                line = self.rfile.readline(65537)
+                if not line:
+                    raise BodyError(400, "Truncated chunked body.")
+                try:
+                    chunk_size = int(line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    raise BodyError(400, "Malformed chunk size.")
+                if chunk_size < 0:
+                    raise BodyError(400, "Malformed chunk size.")
+                if chunk_size == 0:
+                    # Consume optional trailers up to the terminating blank line.
+                    while True:
+                        trailer = self.rfile.readline(65537)
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    return
+                total += chunk_size
+                if limit and total > limit:
+                    raise BodyError(413, "Upload exceeds the maximum allowed size.")
+                remaining = chunk_size
+                while remaining > 0:
+                    piece = self.rfile.read(min(remaining, CHUNK_SIZE))
+                    if not piece:
+                        raise BodyError(400, "Truncated chunked body.")
+                    self.server.touch()
+                    remaining -= len(piece)
+                    yield piece
+                self.rfile.readline(3)  # CRLF that terminates the chunk data
+            return
+
+        # --- Content-Length body ---------------------------------------------
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise BodyError(411, "Content-Length is required.")
+        try:
+            remaining = int(raw_length.strip())
+        except ValueError:
+            raise BodyError(400, "Invalid Content-Length.")
+        if remaining < 0:
+            raise BodyError(400, "Invalid Content-Length.")
+        if limit and remaining > limit:
+            raise BodyError(413, "Upload exceeds the maximum allowed size.")
+        while remaining > 0:
+            piece = self.rfile.read(min(remaining, CHUNK_SIZE))
+            if not piece:
+                raise BodyError(400, "Client closed connection before sending the full body.")
+            self.server.touch()
+            remaining -= len(piece)
+            yield piece
+
+    def _discard_body(self):
+        """Read and throw away a small request body (used by LOCK)."""
+        for _ in self._iter_body():
+            pass
+
+    def _has_body(self):
+        """True when the request announces a non-empty body."""
+        if self.headers.get("Transfer-Encoding"):
+            return True
+        try:
+            return int((self.headers.get("Content-Length") or "0").strip() or "0") > 0
+        except ValueError:
+            return True
+
+    # ---- method entry points ----------------------------------------------
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_HEAD(self):
+        self._dispatch("HEAD")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+    def do_MKCOL(self):
+        self._dispatch("MKCOL")
+
+    def do_PROPFIND(self):
+        self._dispatch("PROPFIND")
+
+    def do_OPTIONS(self):
+        self._dispatch("OPTIONS")
+
+    def do_LOCK(self):
+        self._dispatch("LOCK")
+
+    def do_UNLOCK(self):
+        self._dispatch("UNLOCK")
+
+    # ---- central dispatcher -------------------------------------------------
+    def _dispatch(self, method):
+        self.server.touch()           # any request counts as activity
+        self.close_connection = True  # we always answer with Connection: close
+        head_only = method == "HEAD"
+        try:
+            if not self._check_auth():
+                return
+            if method == "OPTIONS":
+                self._handle_options()
+                return
+            # Strip query string / fragment; the path is what matters.
+            raw_path = self.path.split("#", 1)[0].split("?", 1)[0]
+            if not raw_path.startswith("/"):
+                raw_path = "/" + raw_path
+            target, parts = resolve_request_path(self.server.root, raw_path)
+
+            if method in ("GET", "HEAD"):
+                self._handle_get(target, parts, head_only)
+            elif method == "PUT":
+                self._handle_put(target)
+            elif method == "DELETE":
+                self._handle_delete(target)
+            elif method == "MKCOL":
+                self._handle_mkcol(target)
+            elif method == "PROPFIND":
+                self._handle_propfind(target, parts)
+            elif method == "LOCK":
+                self._handle_lock()
+            elif method == "UNLOCK":
+                self._send_bytes(204)
+            else:  # pragma: no cover - only mapped methods reach here
+                self._send_error(405, "Method not allowed.",
+                                 {"Allow": ALLOWED_METHODS})
+        except PathError as exc:
+            self._send_error(exc.status, exc.message, head_only=head_only)
+        except BodyError as exc:
+            self._send_error(exc.status, exc.message, head_only=head_only)
+        except (BrokenPipeError, ConnectionResetError):
+            # Client went away mid-response; nothing more to do.
+            self.close_connection = True
+        except Exception as exc:  # never let a handler crash the server
+            self.log_error("Unhandled error: %r", exc)
+            try:
+                self._send_error(500, "Internal server error.", head_only=head_only)
+            except OSError:
+                pass
+
+    # ---- OPTIONS ------------------------------------------------------------
+    def _handle_options(self):
+        self._send_bytes(200, b"", content_type=None, extra_headers={
+            "DAV": "1, 2",
+            "Allow": ALLOWED_METHODS,
+            "MS-Author-Via": "DAV",
+        })
+
+    # ---- GET / HEAD ---------------------------------------------------------
+    def _handle_get(self, target, parts, head_only):
+        if not target.exists():
+            self._send_error(404, "Resource not found.", head_only=head_only)
+            return
+        if target.is_dir():
+            self._serve_directory(target, parts, head_only)
+        else:
+            self._serve_file(target, head_only)
+
+    def _serve_file(self, target, head_only):
+        """Serve a file with validators and single-range support."""
+        try:
+            stat_result = target.stat()
+        except OSError:
+            self._send_error(404, "Resource not found.", head_only=head_only)
+            return
+        if not os.access(target, os.R_OK):
+            self._send_error(403, "Resource is not readable.", head_only=head_only)
+            return
+
+        size = stat_result.st_size
+        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        last_modified = email.utils.formatdate(stat_result.st_mtime, usegmt=True)
+        range_header = self.headers.get("Range")
+        byte_range = parse_range_header(range_header, size)
+
+        # Unsatisfiable range -> 416 with the total size advertised.
+        if byte_range == "unsatisfiable":
+            self._send_error(416, "Requested range not satisfiable.",
+                             {"Content-Range": f"bytes */{size}"}, head_only=head_only)
+            return
+
+        if isinstance(byte_range, tuple):
+            start, end = byte_range
+            status = 206
+            length = end - start + 1
+        else:
+            start, end = 0, size - 1
+            status = 200
+            length = size
+
+        # Send headers, then stream the body in chunks.
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Last-Modified", last_modified)
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if head_only or length == 0:
+            return
+        try:
+            with open(target, "rb") as handle:
+                handle.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break  # file shrank while being served
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _serve_directory(self, target, parts, head_only):
+        """Render a simple HTML listing with an upload form and drop zone."""
+        root = self.server.root
+        rows = []
+        try:
+            entries = list(os.scandir(target))
+        except OSError:
+            self._send_error(403, "Directory is not readable.", head_only=head_only)
+            return
+
+        # Sort directories first, then case-insensitive by name.
+        def sort_key(entry):
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            return (not is_dir, entry.name.lower())
+
+        for entry in sorted(entries, key=sort_key):
+            child = target / entry.name
+            # Skip anything whose resolved location escapes the root.
+            try:
+                resolved = child.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if not is_within_root(root, resolved) or resolved == root:
+                continue
+            try:
+                is_dir = resolved.is_dir()
+                size = 0 if is_dir else resolved.stat().st_size
+            except OSError:
+                continue
+            href = url_for_parts(parts + [entry.name], is_dir)
+            name_html = html.escape(entry.name + ("/" if is_dir else ""))
+            size_html = "&mdash;" if is_dir else html.escape(display_size(size))
+            rows.append(
+                f'<tr><td><a href="{html.escape(href, quote=True)}">{name_html}</a></td>'
+                f'<td class="size">{size_html}</td></tr>'
+            )
+
+        if rows:
+            listing = (
+                "<table><thead><tr><th>Name</th><th class=\"size\">Size</th></tr></thead>"
+                "<tbody>" + "\n".join(rows) + "</tbody></table>"
+            )
+        else:
+            listing = "<p class=\"hint\">This folder is empty.</p>"
+
+        # Parent link (hidden at the share root).
+        parent_html = ""
+        if parts:
+            parent_href = url_for_parts(parts[:-1], True)
+            parent_html = (f'<div class="parent"><a href="{html.escape(parent_href, quote=True)}">'
+                           "&larr; Parent folder</a></div>")
+
+        display_path = "/" + "/".join(parts) + ("/" if parts else "")
+        title = f"Index of {display_path}"
+        page = (
+            '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"<title>{html.escape(title)}</title>{_STYLE}</head>\n<body>\n"
+            f"<h1>{html.escape(title)}</h1>\n"
+            f"{parent_html}\n{listing}\n"
+            '<div id="drop">\n'
+            "  <p>Drop files here, or choose files to upload into this folder.</p>\n"
+            '  <form id="upload-form">\n'
+            '    <input type="file" id="file-input" multiple>\n'
+            '    <button type="submit" id="upload-button">Upload</button>\n'
+            "  </form>\n"
+            '  <div id="status" role="status"></div>\n'
+            "  <p class=\"hint\">Existing files with the same name are overwritten.</p>\n"
+            "</div>\n"
+            f"{_UPLOAD_JS}</body>\n</html>\n"
+        )
+        self._send_bytes(200, page, content_type="text/html; charset=utf-8",
+                         extra_headers={"Cache-Control": "no-store"}, head_only=head_only)
+
+    # ---- PUT ----------------------------------------------------------------
+    def _handle_put(self, target):
+        """Create or overwrite a file atomically (temp file in target dir + replace)."""
+        existed = target.exists()
+        if target.is_dir():
+            self._send_error(405, "PUT to a directory is not allowed.",
+                             {"Allow": ALLOWED_METHODS})
+            return
+        parent = target.parent
+        if not parent.is_dir():
+            self._send_error(409, "Parent directory does not exist (create it with MKCOL).")
+            return
+
+        # Fail fast on an oversized Content-Length before touching the disk.
+        limit = self.server.max_upload_bytes
+        if limit and "chunked" not in (self.headers.get("Transfer-Encoding") or "").lower():
+            try:
+                declared = int((self.headers.get("Content-Length") or "").strip())
+            except ValueError:
+                self._send_error(411 if self.headers.get("Content-Length") is None else 400,
+                                 "A valid Content-Length is required.")
+                return
+            if declared < 0:
+                self._send_error(400, "Invalid Content-Length.")
+                return
+            if declared > limit:
+                self._send_error(413, "Upload exceeds the maximum allowed size.")
+                return
+
+        # Write to a unique temporary file in the same directory, then rename
+        # over the destination so readers never observe a half-written file.
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".quickshare-", suffix=".part",
+                                            dir=str(parent))
+        except OSError:
+            self._send_error(500, "Could not create a temporary file.")
+            return
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                for chunk in self._iter_body():
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, str(target))
+            tmp_path = None  # successfully moved into place
+        except BodyError as exc:
+            self._send_error(exc.status, exc.message)
+            return
+        except OSError as exc:
+            self.log_error("PUT failed: %r", exc)
+            self._send_error(500, "Could not store the uploaded file.")
+            return
+        finally:
+            # Always remove the temp file unless it became the destination.
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        if existed:
+            self._send_bytes(204)
+        else:
+            self._send_bytes(201, extra_headers={"Location": self.path.split("?", 1)[0]})
+
+    # ---- DELETE -------------------------------------------------------------
+    def _handle_delete(self, target):
+        """Delete a file, a symlink-free empty directory, or nothing else."""
+        root = self.server.root
+        if target == root:
+            self._send_error(403, "The shared root cannot be deleted.")
+            return
+        if not target.exists():
+            self._send_error(404, "Resource not found.")
+            return
+        try:
+            if target.is_dir():
+                os.rmdir(str(target))   # only succeeds when the directory is empty
+            else:
+                os.unlink(str(target))
+        except OSError:
+            # Non-empty directory or permission problem -> conflict.
+            self._send_error(409, "Directory is not empty or cannot be removed.")
+            return
+        self._send_bytes(204)
+
+    # ---- MKCOL --------------------------------------------------------------
+    def _handle_mkcol(self, target):
+        """Create a collection (directory)."""
+        # RFC 4918: a MKCOL request body is not supported -> 415.
+        if self._has_body():
+            self._send_error(415, "MKCOL request bodies are not supported.")
+            return
+        if target.exists():
+            self._send_error(405, "Resource already exists.", {"Allow": ALLOWED_METHODS})
+            return
+        if target == self.server.root or not target.parent.is_dir():
+            self._send_error(409, "Parent collection does not exist.")
+            return
+        try:
+            os.mkdir(str(target))
+        except FileExistsError:
+            self._send_error(405, "Resource already exists.", {"Allow": ALLOWED_METHODS})
+            return
+        except OSError:
+            self._send_error(409, "Could not create the collection.")
+            return
+        self._send_bytes(201)
+
+    # ---- PROPFIND -----------------------------------------------------------
+    def _handle_propfind(self, target, parts):
+        """Return a 207 Multi-Status XML document for Depth 0 or 1."""
+        depth = (self.headers.get("Depth") or "1").strip().lower()
+        if depth not in ("0", "1"):
+            depth = "1"  # treat "infinity" (or garbage) as Depth 1
+        if not target.exists():
+            self._send_error(404, "Resource not found.")
+            return
+
+        # Collect (segments, resolved path) pairs to report.
+        resources = [(parts, target)]
+        if depth == "1" and target.is_dir():
+            try:
+                names = sorted(os.listdir(target), key=str.lower)
+            except OSError:
+                self._send_error(403, "Directory is not readable.")
+                return
+            for name in names:
+                try:
+                    resolved = (target / name).resolve(strict=True)
+                    resolved.stat()
+                except (OSError, RuntimeError):
+                    continue
+                if not is_within_root(self.server.root, resolved):
+                    continue  # never advertise symlinks pointing outside root
+                resources.append((parts + [name], resolved))
+
+        # Build the multistatus document.  Values are XML-escaped by hand so
+        # there is no dependency on any XML writer.
+        out = ['<?xml version="1.0" encoding="utf-8"?>', '<D:multistatus xmlns:D="DAV:">']
+        for res_parts, res_path in resources:
+            try:
+                stat_result = res_path.stat()
+                is_dir = res_path.is_dir()
+            except OSError:
+                continue
+            href = url_for_parts(res_parts, is_dir)
+            display_name = res_parts[-1] if res_parts else "/"
+            modified = email.utils.formatdate(stat_result.st_mtime, usegmt=True)
+            props = [
+                f"<D:displayname>{html.escape(display_name)}</D:displayname>",
+                f"<D:getlastmodified>{html.escape(modified)}</D:getlastmodified>",
+                "<D:resourcetype><D:collection/></D:resourcetype>" if is_dir
+                else "<D:resourcetype/>",
+            ]
+            if is_dir:
+                props.append("<D:getcontenttype>httpd/unix-directory</D:getcontenttype>")
+            else:
+                props.append(f"<D:getcontentlength>{stat_result.st_size}</D:getcontentlength>")
+                ctype = mimetypes.guess_type(res_path.name)[0] or "application/octet-stream"
+                props.append(f"<D:getcontenttype>{html.escape(ctype)}</D:getcontenttype>")
+            out.append(
+                f"<D:response><D:href>{html.escape(href)}</D:href>"
+                "<D:propstat><D:prop>" + "".join(props) + "</D:prop>"
+                "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            )
+        out.append("</D:multistatus>")
+        body = "\n".join(out) + "\n"
+        self._send_bytes(207, body, content_type='application/xml; charset="utf-8"')
+
+    # ---- LOCK / UNLOCK --------------------------------------------------------
+    def _handle_lock(self):
+        """Issue a minimal, non-enforced in-memory lock token (client compatibility)."""
+        try:
+            if self._has_body():
+                self._discard_body()
+        except BodyError as exc:
+            self._send_error(exc.status, exc.message)
+            return
+        token = "opaquelocktoken:" + str(uuid.uuid4())
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>'
+            "<D:locktype><D:write/></D:locktype>"
+            "<D:lockscope><D:exclusive/></D:lockscope>"
+            "<D:depth>infinity</D:depth>"
+            "<D:owner><D:href>" + html.escape(self.server.user or "public") + "</D:href></D:owner>"
+            "<D:timeout>Second-3600</D:timeout>"
+            "<D:locktoken><D:href>" + html.escape(token) + "</D:href></D:locktoken>"
+            "<D:lockroot><D:href>" + html.escape(self.path.split("?", 1)[0]) + "</D:href></D:lockroot>"
+            "</D:activelock></D:lockdiscovery></D:prop>\n"
+        )
+        self._send_bytes(200, body, content_type='application/xml; charset="utf-8"',
+                         extra_headers={"Lock-Token": f"<{token}>", "Timeout": "Second-3600"})
+
+
+# --------------------------------------------------------------------------
+# Server
+# --------------------------------------------------------------------------
+class QuickShareServer(ThreadingHTTPServer):
+    """Threading HTTP server carrying the share configuration and activity time."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, root, public=False, user=None, password=None,
+                 max_upload_bytes=0, idle_timeout=0.0, quiet=False):
+        self.root = Path(root).resolve()
+        self.public = bool(public)
+        self.user = None if self.public else (user or "")
+        self.password = None if self.public else (password or "")
+        self.max_upload_bytes = int(max_upload_bytes or 0)
+        self.idle_timeout = float(idle_timeout or 0.0)
+        self.quiet = quiet
+        self.last_activity = time.monotonic()
+        self._activity_lock = threading.Lock()
+        # Pick the right address family for IPv6 bind addresses.
+        host = server_address[0]
+        if ":" in host:
+            self.address_family = socket.AF_INET6
+        super().__init__(server_address, QuickShareHandler)
+
+    def touch(self):
+        """Record request activity for the idle-timeout monitor."""
+        with self._activity_lock:
+            self.last_activity = time.monotonic()
+
+    def idle_seconds(self):
+        """Seconds since the last request was seen."""
+        with self._activity_lock:
+            return time.monotonic() - self.last_activity
+
+
+# --------------------------------------------------------------------------
+# Server construction, idle monitoring, Tailscale detection
+# --------------------------------------------------------------------------
+def create_server(root, bind="127.0.0.1", port=DEFAULT_PORT, public=False, user=None,
+                  password=None, max_upload_bytes=0, idle_timeout=0.0, quiet=False):
+    """Validate the root directory and build a bound (not yet serving) server."""
+    root_path = Path(root).expanduser().resolve()
+    if not root_path.is_dir():
+        raise NotADirectoryError(f"not a directory: {root}")
+    # Fill in defaults (random password, "share" user) when called as a library.
+    user, password, _, _ = resolve_credentials(public, user, password)
+    server = QuickShareServer(
+        (bind, int(port)), root_path, public=public, user=user, password=password,
+        max_upload_bytes=max_upload_bytes, idle_timeout=idle_timeout, quiet=quiet,
+    )
+    return server
+
+
+def start_idle_monitor(server, stop_event):
+    """Start a daemon thread that shuts the server down after inactivity.
+
+    Returns the thread, or None when the idle timeout is disabled (<= 0).
+    ``stop_event`` lets the caller stop the monitor when the server exits for
+    another reason (Ctrl+C, SIGTERM, or an explicit shutdown()).
+    """
+    timeout = server.idle_timeout
+    if not timeout or timeout <= 0:
+        return None
+
+    def _watch():
+        # Poll often enough to notice inactivity promptly without busy-looping.
+        interval = max(0.05, min(1.0, timeout / 4.0))
+        while not stop_event.wait(interval):
+            if server.idle_seconds() >= timeout:
+                # shutdown() must run outside the serve_forever thread; this is it.
+                server.shutdown()
+                return
+
+    thread = threading.Thread(target=_watch, name="quickshare-idle-monitor", daemon=True)
+    thread.start()
+    return thread
+
+
+def detect_tailscale_ip():
+    """Return the first Tailscale IPv4 address from ``tailscale ip -4``, or None."""
+    try:
+        result = subprocess.run(["tailscale", "ip", "-4"], capture_output=True,
+                                text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        try:
+            ipaddress.IPv4Address(candidate)
+        except ValueError:
+            return None
+        return candidate
+    return None
+
+
+def resolve_credentials(public, user, password):
+    """Work out the effective credentials.
+
+    Returns (user, password, generated_user, generated_password).  When auth
+    is enabled, a missing username defaults to "share" and a missing password
+    is generated with secrets.token_urlsafe(12).  For --public the first two
+    values are None.
+    """
+    if public:
+        return None, None, False, False
+    generated_user = not user
+    generated_password = not password
+    effective_user = user or DEFAULT_USER
+    effective_password = password or secrets.token_urlsafe(12)
+    return effective_user, effective_password, generated_user, generated_password
+
+
+def format_url(host, port):
+    """Build an http://host:port/ URL, bracketing IPv6 literals."""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}/"
+
+
+def build_startup_lines(server, bind, tailscale_ip):
+    """Human-readable startup summary (also used by tests)."""
+    port = server.server_address[1]
+    wildcard = bind in ("0.0.0.0", "::", "")
+    local_host = "127.0.0.1" if wildcard else bind
+    bind_host = f"[{bind}]" if ":" in bind and not bind.startswith("[") else bind
+    lines = [
+        f"quickshare {VERSION}",
+        f"Root:          {server.root}",
+        f"Bind:          {bind_host}:{port}",
+        f"Local URL:     {format_url(local_host, port)}",
+    ]
+    # Tailscale URL is shown only when the tailnet address is actually served.
+    if tailscale_ip and (wildcard or bind == tailscale_ip):
+        lines.append(f"Tailscale URL: {format_url(tailscale_ip, port)}")
+    elif tailscale_ip:
+        lines.append(f"Tailscale URL: (not exposed; bound to {bind}, tailnet IP is "
+                     f"{tailscale_ip} - use --bind {tailscale_ip} or --bind 0.0.0.0)")
+    else:
+        lines.append("Tailscale URL: (not detected; is Tailscale running?)")
+
+    if server.public:
+        lines.append("Auth:          public (no authentication - anyone who can reach "
+                     "this port can read/write files)")
+    else:
+        lines.append("Auth:          HTTP Basic required")
+        lines.append(f"User:          {server.user}")
+        lines.append(f"Password:      {server.password}")
+        lines.append("               (browsers will prompt; URLs do not embed credentials)")
+    if server.idle_timeout > 0:
+        lines.append(f"Idle timeout:  {server.idle_timeout:g}s (server stops after this long "
+                     "without requests)")
+    else:
+        lines.append("Idle timeout:  disabled")
+    if server.max_upload_bytes:
+        lines.append(f"Max upload:    {server.max_upload_bytes / (1024 * 1024):g} MB")
+    else:
+        lines.append("Max upload:    unlimited")
+    lines.append("Press Ctrl+C to stop.")
+    return lines
+
+
+# --------------------------------------------------------------------------
+# Command line interface
+# --------------------------------------------------------------------------
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="quickshare",
+        description="Quick file share server over Tailscale with a browser UI and WebDAV.",
+        epilog=(
+            "Examples:\n"
+            "  quickshare ~/Downloads\n"
+            "  quickshare ~/Downloads --port 9000 --idle-timeout 600\n"
+            "  quickshare ~/Downloads --public --bind 0.0.0.0 --port 8080\n"
+            "  quickshare ~/Downloads --user alice --password 'secret'\n"
+            "\n"
+            "Defaults: binds to the first Tailscale IPv4 address (or 127.0.0.1 when\n"
+            "Tailscale is unavailable), port 8080, HTTP Basic auth with a generated\n"
+            "password, and a 900 second idle timeout."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("dir", nargs="?", default=".", metavar="DIR",
+                        help="directory to share (default: current directory)")
+    parser.add_argument("--bind", metavar="ADDR", default=None,
+                        help="address to listen on (default: Tailscale IPv4, else 127.0.0.1)")
+    parser.add_argument("--port", metavar="N", type=int, default=DEFAULT_PORT,
+                        help=f"TCP port, 0 picks a free port (default: {DEFAULT_PORT})")
+    parser.add_argument("--user", metavar="USER", default=None,
+                        help="HTTP Basic auth username (default: 'share')")
+    parser.add_argument("--password", metavar="PASS", default=None,
+                        help="HTTP Basic auth password (default: random)")
+    parser.add_argument("--public", action="store_true",
+                        help="disable authentication (anyone reaching the port has full access)")
+    parser.add_argument("--idle-timeout", metavar="SEC", type=float,
+                        default=DEFAULT_IDLE_TIMEOUT,
+                        help="shut down after SEC seconds without requests; 0 disables "
+                             f"(default: {DEFAULT_IDLE_TIMEOUT:g})")
+    parser.add_argument("--max-upload-mb", metavar="N", type=float,
+                        default=DEFAULT_MAX_UPLOAD_MB,
+                        help="maximum PUT upload size in MB; 0 means unlimited "
+                             f"(default: {DEFAULT_MAX_UPLOAD_MB:g})")
+    parser.add_argument("--version", action="version", version=f"quickshare {VERSION}")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # ---- validate numeric options ----------------------------------------
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    if args.idle_timeout < 0 or args.idle_timeout != args.idle_timeout:
+        parser.error("--idle-timeout must be 0 (disabled) or a positive number of seconds")
+    if args.max_upload_mb < 0 or args.max_upload_mb != args.max_upload_mb:
+        parser.error("--max-upload-mb must be 0 (unlimited) or a positive number")
+    root = Path(args.dir).expanduser()
+    if not root.is_dir():
+        parser.error(f"not a directory: {args.dir}")
+
+    # ---- pick bind address / generate credentials -------------------------
+    tailscale_ip = detect_tailscale_ip()
+    bind = args.bind if args.bind else (tailscale_ip or "127.0.0.1")
+    # Missing username defaults to "share"; missing password is generated.
+    user, password, _, _ = resolve_credentials(args.public, args.user, args.password)
+    max_upload_bytes = int(args.max_upload_mb * 1024 * 1024)
+
+    # ---- build and bind the server ----------------------------------------
+    try:
+        server = create_server(
+            root, bind=bind, port=args.port, public=args.public,
+            user=user, password=password, max_upload_bytes=max_upload_bytes,
+            idle_timeout=args.idle_timeout,
+        )
+    except OSError as exc:
+        print(f"quickshare: cannot listen on {bind}:{args.port}: {exc}", file=sys.stderr)
+        return 1
+
+    # ---- print startup summary (flush so scripts can parse the port) ------
+    for line in build_startup_lines(server, bind, tailscale_ip):
+        print(line, flush=True)
+    if server.public and (args.user or args.password):
+        print("Note: --user/--password are ignored because --public was given.",
+              file=sys.stderr, flush=True)
+
+    # ---- serve until Ctrl+C, SIGTERM, or idle timeout ----------------------
+    def _on_sigterm(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass  # not in the main thread (e.g. embedded use) - skip signal setup
+
+    stop_event = threading.Event()
+    start_idle_monitor(server, stop_event)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        print("\nShutting down...", file=sys.stderr, flush=True)
+    finally:
+        stop_event.set()          # stop the idle monitor thread if it is waiting
+        server.server_close()     # always release the listening socket / port
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

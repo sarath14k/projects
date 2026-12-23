@@ -1,0 +1,1418 @@
+#!/usr/bin/env python3
+"""dotfiles-drift: compare a live home directory with a dotfiles repository.
+
+The repository layout is expected to be:
+
+    <repo>/manifest.txt          list of paths relative to $HOME
+    <repo>/home/<relative-path>  captured copies of those paths
+
+Only the Python 3 standard library is used.  The tool is read-only unless
+``--sync`` is given, and ``--sync`` only ever writes inside ``<repo>/home``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+TOOL = "dotfiles-drift"
+VERSION = "1.0.0"
+
+# Exit codes mandated by the CLI contract.
+EXIT_OK = 0
+EXIT_DRIFT = 1
+EXIT_ERROR = 2
+
+# Read regular files in 1 MiB chunks so large files do not need to fit in RAM.
+HASH_CHUNK = 1024 * 1024
+
+# Unified diffs are only produced for reasonably small text files.
+MAX_DIFF_BYTES = 1024 * 1024
+BINARY_PROBE_BYTES = 8192
+
+# Directories named ".git" are skipped everywhere inside compared trees.
+SKIP_NAMES = {".git"}
+
+# Entry statuses in display order.
+STATUS_ORDER = (
+    "modified",
+    "only-live",
+    "only-repo",
+    "missing",
+    "error",
+    "special",
+    "identical",
+)
+STATUS_TITLES = {
+    "modified": "Modified (differs between home and repo)",
+    "only-live": "Only in home (missing from repo)",
+    "only-repo": "Only in repo (missing from home)",
+    "missing": "Missing (listed in manifest, absent in both)",
+    "error": "Errors (unreadable or unscannable)",
+    "special": "Special files (not compared/synced)",
+    "identical": "Identical",
+}
+STATUS_MARKS = {
+    "modified": "!",
+    "only-live": "+",
+    "only-repo": "-",
+    "missing": "?",
+    "error": "x",
+    "special": "*",
+    "identical": "=",
+}
+
+# Keys tracked in each entry's "counts" object.
+COUNT_KEYS = ("identical", "modified", "only_live", "only_repo", "special")
+
+
+# ---------------------------------------------------------------------------
+# Errors and small helpers
+# ---------------------------------------------------------------------------
+
+
+class DriftError(Exception):
+    """Fatal configuration/usage/validation error (maps to exit code 2)."""
+
+
+class SafetyError(Exception):
+    """Raised when a write would escape the repository or touch a bad type."""
+
+
+def node_type(path):
+    """Return the lstat-based type of *path*, or None when it is absent.
+
+    symlinks are never followed: a symlink to a directory is reported as a
+    "symlink", which is how directory symlinks are kept as leaves.
+    """
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        # NotADirectoryError means an ancestor is a file, so the path is absent.
+        return None
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISDIR(mode):
+        return "dir"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISFIFO(mode):
+        return "fifo"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode):
+        return "chardev"
+    if stat.S_ISBLK(mode):
+        return "blockdev"
+    return "special"
+
+
+def is_special_type(ntype):
+    """True for node types other than regular files, dirs and symlinks."""
+    return ntype not in (None, "file", "dir", "symlink")
+
+
+def fmt_size(num):
+    """Format a byte count in a compact human-readable form."""
+    num = int(num)
+    if num < 1024:
+        return f"{num} B"
+    value = float(num)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.1f} {unit}"
+    return f"{num} B"
+
+
+def sha256_file(path):
+    """Hash a regular file with SHA-256 using fixed-size chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(HASH_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def path_is_within(child, root):
+    """Return True when *child* is equal to or below *root* (both absolute).
+
+    This is a lexical check; callers combine it with realpath checks on the
+    parent directory to catch symlink escapes.
+    """
+    try:
+        return os.path.commonpath([root, child]) == root
+    except ValueError:
+        # Different drives/roots on platforms where commonpath raises.
+        return False
+
+
+def add_entry_size(entry, side, ntype, size):
+    """Accumulate regular-file bytes per side for an entry's summary."""
+    if ntype == "file":
+        entry["sizes"][side] += int(size)
+
+
+# ---------------------------------------------------------------------------
+# Manifest parsing and path validation
+# ---------------------------------------------------------------------------
+
+
+def read_manifest(manifest_path, home_root, repo_root):
+    """Read and validate manifest.txt.
+
+    Returns a list of normalized relative paths.  Blank lines and lines whose
+    first non-whitespace character is ``#`` are ignored.  Surrounding
+    whitespace is stripped (paths may still contain spaces internally).
+    Any unsafe path aborts the whole run with DriftError.
+    """
+    try:
+        with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+            lines = fh.readlines()
+    except OSError as exc:
+        raise DriftError(f"cannot read manifest {manifest_path}: {exc}") from exc
+
+    home_abs = os.path.abspath(home_root)
+    repo_abs = os.path.abspath(repo_root)
+    home_real = os.path.realpath(home_root)
+    repo_real = os.path.realpath(repo_root)
+
+    entries = []
+    seen = set()
+    problems = []
+
+    for lineno, raw in enumerate(lines, 1):
+        # Comments and blank lines are not paths.
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        error = None
+        norm = None
+
+        # Reject embedded NULs and absolute paths outright.
+        if "\x00" in line:
+            error = "contains a NUL byte"
+        elif os.path.isabs(line):
+            error = "absolute paths are not allowed"
+        else:
+            parts = line.split("/")
+            # Reject any explicit parent-directory component, even if it would
+            # normalize back inside (e.g. "a/../b").
+            if any(part == ".." for part in parts):
+                error = "path traversal component '..' is not allowed"
+            else:
+                norm = os.path.normpath(line)
+                if norm in ("", ".") or os.path.isabs(norm) or norm.startswith(".."):
+                    error = "path does not name a file inside the home directory"
+                else:
+                    # Check both live and repo destinations: lexical containment
+                    # first, then the realpath of the *parent* directory.  The
+                    # final component is deliberately not resolved, so a
+                    # symlink leaf pointing elsewhere is still a legal entry;
+                    # only traversal through a symlinked parent is rejected.
+                    targets = (
+                        ("home", home_abs, home_real, os.path.join(home_abs, norm)),
+                        ("repo", repo_abs, repo_real, os.path.join(repo_abs, "home", norm)),
+                    )
+                    for label, root_abs, root_real, target in targets:
+                        target = os.path.normpath(target)
+                        if not path_is_within(target, root_abs) or target == root_abs:
+                            error = f"path escapes the {label} root"
+                            break
+                        parent_real = os.path.realpath(os.path.dirname(target))
+                        if not path_is_within(parent_real, root_real):
+                            error = (
+                                f"parent directory resolves outside the {label} root "
+                                f"({parent_real})"
+                            )
+                            break
+
+        if error:
+            problems.append(f"line {lineno}: {line!r}: {error}")
+            continue
+
+        # Ignore duplicate manifest entries after normalization.
+        if norm in seen:
+            continue
+        seen.add(norm)
+        entries.append(norm)
+
+    if problems:
+        raise DriftError("invalid manifest path(s):\n  " + "\n  ".join(problems))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Comparison engine
+# ---------------------------------------------------------------------------
+
+
+class Comparer:
+    """Compares manifest entries between the live home and the repo copy."""
+
+    def __init__(self, want_diff):
+        self.want_diff = want_diff
+        self.errors = []  # Global non-fatal scan/hash errors (force exit 2).
+
+    # -- change/error recording helpers ------------------------------------
+
+    def add_error(self, path, message):
+        self.errors.append({"path": path, "message": message})
+
+    @staticmethod
+    def add_change(entry, path, status, reason, **fields):
+        change = {"path": path, "status": status, "reason": reason}
+        change.update(fields)
+        entry["changes"].append(change)
+        return change
+
+    def list_children(self, abs_dir, rel_dir):
+        """Return sorted child names of a directory, skipping .git."""
+        try:
+            with os.scandir(abs_dir) as it:
+                names = [e.name for e in it if e.name not in SKIP_NAMES]
+        except OSError as exc:
+            self.add_error(rel_dir, f"cannot read directory: {exc}")
+            return []
+        names.sort()
+        return names
+
+    @staticmethod
+    def new_entry(rel):
+        return {
+            "path": rel,
+            "status": "identical",
+            "live_type": None,
+            "repo_type": None,
+            "counts": {key: 0 for key in COUNT_KEYS},
+            "sizes": {"live": 0, "repo": 0},
+            "changes": [],
+        }
+
+    # -- public entry point ------------------------------------------------
+
+    def compare_entry(self, rel, home_root, repo_root):
+        """Compare one manifest path and return its structured entry record."""
+        live_abs = os.path.join(home_root, rel)
+        repo_abs = os.path.join(repo_root, "home", rel)
+        entry = self.new_entry(rel)
+
+        live_type = node_type(live_abs)
+        repo_type = node_type(repo_abs)
+        entry["live_type"] = live_type
+        entry["repo_type"] = repo_type
+
+        # Absent from both sides: listed in manifest but not present anywhere.
+        if live_type is None and repo_type is None:
+            entry["status"] = "missing"
+            return entry
+
+        # Missing on one side: collect the whole subtree from the other side.
+        if live_type is None:
+            self.collect_side(repo_abs, rel, "repo", entry)
+        elif repo_type is None:
+            self.collect_side(live_abs, rel, "live", entry)
+        else:
+            # Both sides exist at the top level.  A directory pair is compared
+            # recursively; all other pairs are compared as single nodes.
+            self.compare_node(live_abs, repo_abs, rel, entry)
+
+        # Decide the entry-level status from the itemized change counts.
+        counts = entry["counts"]
+        both_exist = live_type is not None and repo_type is not None
+        if counts["modified"] > 0:
+            entry["status"] = "modified"
+        elif both_exist and (counts["only_live"] > 0 or counts["only_repo"] > 0):
+            # Both manifest paths exist (e.g. two directories) but children
+            # differ; that is drift on this entry.
+            entry["status"] = "modified"
+        elif counts["only_live"] > 0:
+            entry["status"] = "only-live"
+        elif counts["only_repo"] > 0:
+            entry["status"] = "only-repo"
+        elif counts["special"] > 0:
+            entry["status"] = "special"
+        elif any(change["status"] == "error" for change in entry["changes"]):
+            entry["status"] = "error"
+        else:
+            entry["status"] = "identical"
+        return entry
+
+    # -- one-sided subtree collection --------------------------------------
+
+    def collect_side(self, abs_path, rel, side, entry):
+        """Record every leaf below *abs_path* as only-live or only-repo.
+
+        Directories are descended recursively (never following symlinks);
+        only empty directories get their own change record, because non-empty
+        directories are implied by their leaves.
+        """
+        status = "only-live" if side == "live" else "only-repo"
+        count_key = "only_live" if side == "live" else "only_repo"
+        ntype = node_type(abs_path)
+        if ntype is None:
+            return
+
+        # Directory: recurse into children; skip .git and record empty dirs.
+        if ntype == "dir":
+            names = self.list_children(abs_path, rel)
+            if not names:
+                entry["counts"][count_key] += 1
+                self.add_change(
+                    entry,
+                    rel,
+                    status,
+                    "added-empty-dir" if side == "live" else "missing-empty-dir",
+                    kind="dir",
+                    live_type="dir" if side == "live" else None,
+                    repo_type="dir" if side == "repo" else None,
+                )
+                return
+            for name in names:
+                self.collect_side(
+                    os.path.join(abs_path, name),
+                    os.path.join(rel, name).replace(os.sep, "/"),
+                    side,
+                    entry,
+                )
+            return
+
+        # Leaf node.  Special files are reported but flagged as not syncable.
+        try:
+            st = os.lstat(abs_path)
+        except OSError as exc:
+            self.add_error(rel, f"cannot lstat: {exc}")
+            return
+
+        common = {
+            "kind": ntype,
+            "live_type": ntype if side == "live" else None,
+            "repo_type": ntype if side == "repo" else None,
+        }
+        if side == "live":
+            common["live_size"] = st.st_size if ntype == "file" else 0
+        else:
+            common["repo_size"] = st.st_size if ntype == "file" else 0
+
+        if ntype == "symlink":
+            try:
+                target = os.readlink(abs_path)
+            except OSError as exc:
+                self.add_error(rel, f"cannot read symlink: {exc}")
+                return
+            if side == "live":
+                common["live_target"] = target
+            else:
+                common["repo_target"] = target
+
+        if is_special_type(ntype):
+            # Counted both as drift on the missing side and as a special file.
+            entry["counts"][count_key] += 1
+            entry["counts"]["special"] += 1
+            self.add_change(entry, rel, status, "special-file", **common)
+            return
+
+        entry["counts"][count_key] += 1
+        add_entry_size(entry, side, ntype, st.st_size)
+        self.add_change(
+            entry,
+            rel,
+            status,
+            "added-live" if side == "live" else "missing-live",
+            **common,
+        )
+
+    # -- two-sided recursive comparison ------------------------------------
+
+    def compare_node(self, live_abs, repo_abs, rel, entry):
+        """Compare a live node against its repo counterpart, recursing on dirs."""
+        lt = node_type(live_abs)
+        rt = node_type(repo_abs)
+
+        # Defensive handling in case a node vanished between scan and compare.
+        if lt is None and rt is None:
+            return
+        if lt is None:
+            self.collect_side(repo_abs, rel, "repo", entry)
+            return
+        if rt is None:
+            self.collect_side(live_abs, rel, "live", entry)
+            return
+
+        # Type mismatch (file vs dir vs symlink vs special): one change record,
+        # never descend into the directory side of a mismatch.
+        if lt != rt:
+            entry["counts"]["modified"] += 1
+            fields = {"kind": "type", "live_type": lt, "repo_type": rt}
+            for side, path, ntype in (("live", live_abs, lt), ("repo", repo_abs, rt)):
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if ntype == "file":
+                    fields[f"{side}_size"] = st.st_size
+                    add_entry_size(entry, side, ntype, st.st_size)
+            if is_special_type(lt) or is_special_type(rt):
+                entry["counts"]["special"] += 1
+            self.add_change(entry, rel, "modified", "type-mismatch", **fields)
+            return
+
+        # Directory pair: union of child names (skipping .git) in sorted order.
+        if lt == "dir":
+            live_names = self.list_children(live_abs, rel)
+            repo_names = self.list_children(repo_abs, rel)
+            for name in sorted(set(live_names) | set(repo_names)):
+                self.compare_node(
+                    os.path.join(live_abs, name),
+                    os.path.join(repo_abs, name),
+                    os.path.join(rel, name).replace(os.sep, "/"),
+                    entry,
+                )
+            return
+
+        # Regular file pair: compare size first, then SHA-256 content hashes.
+        if lt == "file":
+            try:
+                live_st = os.lstat(live_abs)
+                repo_st = os.lstat(repo_abs)
+            except OSError as exc:
+                self.add_error(rel, f"cannot stat file: {exc}")
+                self.add_change(entry, rel, "error", "unreadable", kind="file")
+                return
+            entry["sizes"]["live"] += live_st.st_size
+            entry["sizes"]["repo"] += repo_st.st_size
+
+            live_hash = repo_hash = None
+            if live_st.st_size == repo_st.st_size:
+                # Equal sizes still need content hashes to prove identity.
+                try:
+                    live_hash = sha256_file(live_abs)
+                    repo_hash = sha256_file(repo_abs)
+                except OSError as exc:
+                    self.add_error(rel, f"cannot hash file: {exc}")
+                    self.add_change(entry, rel, "error", "unreadable", kind="file")
+                    return
+                if live_hash == repo_hash:
+                    entry["counts"]["identical"] += 1
+                    return
+            else:
+                # Different sizes already prove the content differs; hashes are
+                # still recorded for usefulness but failures are non-fatal here.
+                try:
+                    live_hash = sha256_file(live_abs)
+                except OSError as exc:
+                    self.add_error(rel, f"cannot hash live file: {exc}")
+                try:
+                    repo_hash = sha256_file(repo_abs)
+                except OSError as exc:
+                    self.add_error(rel, f"cannot hash repo file: {exc}")
+
+            entry["counts"]["modified"] += 1
+            change = self.add_change(
+                entry,
+                rel,
+                "modified",
+                "content",
+                kind="file",
+                live_type="file",
+                repo_type="file",
+                live_size=live_st.st_size,
+                repo_size=repo_st.st_size,
+                live_sha256=live_hash,
+                repo_sha256=repo_hash,
+            )
+
+            # Optional unified diff for changed text files (size/binary gated).
+            if self.want_diff:
+                diff_text, skip_reason = self.make_diff(
+                    live_abs, repo_abs, rel, live_st.st_size, repo_st.st_size
+                )
+                if diff_text is not None:
+                    change["diff"] = diff_text
+                elif skip_reason:
+                    change["diff_skipped"] = skip_reason
+            return
+
+        # Symlink pair: compare the raw link targets without following them.
+        if lt == "symlink":
+            try:
+                live_target = os.readlink(live_abs)
+                repo_target = os.readlink(repo_abs)
+            except OSError as exc:
+                self.add_error(rel, f"cannot read symlink: {exc}")
+                self.add_change(entry, rel, "error", "unreadable-symlink", kind="symlink")
+                return
+            if live_target == repo_target:
+                entry["counts"]["identical"] += 1
+                return
+            entry["counts"]["modified"] += 1
+            self.add_change(
+                entry,
+                rel,
+                "modified",
+                "symlink-target",
+                kind="symlink",
+                live_type="symlink",
+                repo_type="symlink",
+                live_target=live_target,
+                repo_target=repo_target,
+            )
+            return
+
+        # Both sides are special files (e.g. FIFOs): report, never sync.
+        entry["counts"]["special"] += 1
+        self.add_change(
+            entry,
+            rel,
+            "special",
+            "special-file",
+            kind=lt,
+            live_type=lt,
+            repo_type=rt,
+        )
+
+    # -- diffs --------------------------------------------------------------
+
+    @staticmethod
+    def make_diff(live_abs, repo_abs, rel, live_size, repo_size):
+        """Return (unified_diff_text, None) or (None, skip_reason).
+
+        Binary files and files larger than MAX_DIFF_BYTES are skipped.  The
+        diff is oriented repo -> live so it mirrors what --sync would do.
+        """
+        if live_size > MAX_DIFF_BYTES or repo_size > MAX_DIFF_BYTES:
+            return None, "large"
+        try:
+            with open(repo_abs, "rb") as fh:
+                repo_bytes = fh.read()
+            with open(live_abs, "rb") as fh:
+                live_bytes = fh.read()
+        except OSError:
+            return None, "unreadable"
+
+        # A NUL byte in the probe window is the classic binary-file signal.
+        if (
+            b"\x00" in repo_bytes[:BINARY_PROBE_BYTES]
+            or b"\x00" in live_bytes[:BINARY_PROBE_BYTES]
+        ):
+            return None, "binary"
+
+        # Only valid UTF-8 text gets a diff; decoding failures count as binary.
+        try:
+            repo_text = repo_bytes.decode("utf-8")
+            live_text = live_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "binary"
+
+        diff_lines = difflib.unified_diff(
+            repo_text.splitlines(keepends=True),
+            live_text.splitlines(keepends=True),
+            fromfile=f"repo/home/{rel}",
+            tofile=f"live/{rel}",
+            lineterm="\n",
+        )
+        text = "".join(diff_lines)
+        if not text:
+            # Content differs only in something difflib ignores (rare, e.g.
+            # line ending at EOF); still return a useful unified diff marker.
+            text = f"--- repo/home/{rel}\n+++ live/{rel}\n"
+        return text, None
+
+
+# ---------------------------------------------------------------------------
+# Sync planning and safe execution
+# ---------------------------------------------------------------------------
+
+
+def build_sync_plan(entries):
+    """Turn comparison changes into atomic live -> repo actions.
+
+    Only only-live and modified items generate actions.  Repo-only items are
+    intentionally left untouched (never delete repo files by default).
+    """
+    actions = []
+    skipped = []
+    untouched = []
+
+    for entry in entries:
+        for change in entry["changes"]:
+            rel = change["path"]
+            status = change["status"]
+
+            # Repo-only content is preserved, never deleted.
+            if status == "only-repo":
+                untouched.append(rel)
+                continue
+            # Both-special or unreadable/error records cannot be synced.
+            if status == "special":
+                skipped.append({"path": rel, "reason": "special file not supported"})
+                continue
+            if status == "error":
+                skipped.append({"path": rel, "reason": "unreadable during scan"})
+                continue
+
+            if status == "only-live":
+                lt = change.get("live_type")
+                if lt == "file":
+                    actions.append(
+                        {
+                            "op": "copy",
+                            "path": rel,
+                            "source": None,  # filled in below by caller roots
+                            "destination": None,
+                            "reason": change.get("reason", "added-live"),
+                        }
+                    )
+                elif lt == "symlink":
+                    actions.append(
+                        {
+                            "op": "symlink",
+                            "path": rel,
+                            "source": None,
+                            "destination": None,
+                            "target": change.get("live_target", ""),
+                            "reason": change.get("reason", "added-live"),
+                        }
+                    )
+                elif lt == "dir":
+                    actions.append(
+                        {
+                            "op": "mkdir",
+                            "path": rel,
+                            "source": None,
+                            "destination": None,
+                            "reason": change.get("reason", "added-empty-dir"),
+                        }
+                    )
+                else:
+                    # Special files found only live are reported but not copied.
+                    skipped.append(
+                        {"path": rel, "reason": f"special file not supported ({lt})"}
+                    )
+                continue
+
+            if status == "modified":
+                reason = change.get("reason")
+                if reason == "content":
+                    actions.append(
+                        {
+                            "op": "copy",
+                            "path": rel,
+                            "source": None,
+                            "destination": None,
+                            "reason": "modified-content",
+                        }
+                    )
+                elif reason == "symlink-target":
+                    actions.append(
+                        {
+                            "op": "symlink",
+                            "path": rel,
+                            "source": None,
+                            "destination": None,
+                            "target": change.get("live_target", ""),
+                            "reason": "symlink-target",
+                        }
+                    )
+                elif reason == "type-mismatch":
+                    lt = change.get("live_type")
+                    rt = change.get("repo_type")
+                    # Replacing a repo directory would delete repo-only files,
+                    # so that case is skipped and left for manual resolution.
+                    if is_special_type(lt) or is_special_type(rt):
+                        skipped.append(
+                            {"path": rel, "reason": "type mismatch involving special file"}
+                        )
+                    elif lt == "dir" and rt in ("file", "symlink"):
+                        actions.append(
+                            {
+                                "op": "replace-dir",
+                                "path": rel,
+                                "source": None,
+                                "destination": None,
+                                "reason": "type-mismatch: repo leaf -> live directory",
+                            }
+                        )
+                    elif lt in ("file", "symlink") and rt == "dir":
+                        skipped.append(
+                            {
+                                "path": rel,
+                                "reason": "live leaf vs repo directory: refusing to delete repo directory",
+                            }
+                        )
+                    elif lt == "file" and rt in ("file", "symlink"):
+                        actions.append(
+                            {
+                                "op": "replace-file",
+                                "path": rel,
+                                "source": None,
+                                "destination": None,
+                                "reason": "type-mismatch: live file",
+                            }
+                        )
+                    elif lt == "symlink" and rt in ("file", "symlink"):
+                        actions.append(
+                            {
+                                "op": "replace-symlink",
+                                "path": rel,
+                                "source": None,
+                                "destination": None,
+                                "target": change.get("live_target", ""),
+                                "reason": "type-mismatch: live symlink",
+                            }
+                        )
+                    else:
+                        skipped.append(
+                            {"path": rel, "reason": f"unsupported type mismatch ({lt} vs {rt})"}
+                        )
+
+    return actions, skipped, untouched
+
+
+def ensure_destination_in_repo(dst, repo_root, create_parents):
+    """Validate *dst* is inside the repo and its parent chain is symlink-free.
+
+    Existing parent directories must not be symlinks (otherwise a write could
+    escape the repo).  Missing parent directories are created when
+    ``create_parents`` is true and merely checked for safety in dry-run mode.
+    Returns the absolute destination path to operate on.
+    """
+    repo_abs = os.path.abspath(repo_root)
+    repo_real = os.path.realpath(repo_root)
+    dst_abs = os.path.abspath(dst)
+
+    # Lexical containment + explicit component checks.
+    if dst_abs == repo_abs or not path_is_within(dst_abs, repo_abs):
+        raise SafetyError(f"destination escapes repository: {dst}")
+    rel = os.path.relpath(dst_abs, repo_abs)
+    parts = rel.split(os.sep)
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise SafetyError(f"invalid destination path: {dst}")
+
+    # Walk the parent components under the *real* repo root, refusing symlinks.
+    cur = repo_real
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.lexists(cur):
+            if os.path.islink(cur):
+                raise SafetyError(f"refusing to write through symlinked directory: {cur}")
+            if not os.path.isdir(cur):
+                raise SafetyError(f"parent path is not a directory: {cur}")
+        else:
+            if create_parents:
+                os.mkdir(cur)
+            else:
+                break
+
+    # Final realpath check of the parent (after possible creation).
+    parent = os.path.dirname(dst_abs)
+    if os.path.exists(parent):
+        parent_real = os.path.realpath(parent)
+        if not path_is_within(parent_real, repo_real):
+            raise SafetyError(f"destination parent resolves outside repository: {parent}")
+    return dst_abs
+
+
+def ensure_live_source(src, home_root, expected_types=("file", "dir", "symlink")):
+    """Validate that a live source path is safely inside the home root."""
+    home_abs = os.path.abspath(home_root)
+    home_real = os.path.realpath(home_root)
+    src_abs = os.path.abspath(src)
+    if src_abs == home_abs or not path_is_within(src_abs, home_abs):
+        raise SafetyError(f"source escapes home directory: {src}")
+    parent_real = os.path.realpath(os.path.dirname(src_abs))
+    if not path_is_within(parent_real, home_real):
+        raise SafetyError(f"source parent resolves outside home directory: {src}")
+    ntype = node_type(src_abs)
+    if ntype not in expected_types:
+        raise SafetyError(f"live source is {ntype}, expected {expected_types}: {src}")
+    return src_abs, ntype
+
+
+def replace_repo_leaf(dst, allowed=("file", "symlink")):
+    """Remove an existing repo leaf if present; refuse dirs/specials."""
+    if not os.path.lexists(dst):
+        return
+    current = node_type(dst)
+    if current in allowed:
+        os.unlink(dst)
+        return
+    raise SafetyError(f"refusing to replace {current} at repo path: {dst}")
+
+
+def copy_tree_live_to_repo(live_dir, repo_dir, repo_root, home_root, skipped_specials):
+    """Copy a live directory tree into a fresh repo directory (no deletion)."""
+    # List children sorted, skipping .git; never follow directory symlinks.
+    try:
+        with os.scandir(live_dir) as it:
+            names = sorted(e.name for e in it if e.name not in SKIP_NAMES)
+    except OSError as exc:
+        raise SafetyError(f"cannot read live directory {live_dir}: {exc}") from exc
+
+    for name in names:
+        live_child = os.path.join(live_dir, name)
+        repo_child = os.path.join(repo_dir, name)
+        child_type = node_type(live_child)
+        if child_type is None:
+            continue
+        if child_type == "dir":
+            # Ensure the target directory does not collide with a symlink.
+            ensure_destination_in_repo(repo_child, repo_root, create_parents=True)
+            if os.path.lexists(repo_child):
+                if os.path.islink(repo_child) or not os.path.isdir(repo_child):
+                    raise SafetyError(f"refusing to replace non-directory: {repo_child}")
+            else:
+                os.mkdir(repo_child)
+            copy_tree_live_to_repo(
+                live_child, repo_child, repo_root, home_root, skipped_specials
+            )
+        elif child_type == "file":
+            # Validate live file and destination, then copy with metadata.
+            src_abs, _ = ensure_live_source(live_child, home_root, ("file",))
+            dst = ensure_destination_in_repo(repo_child, repo_root, create_parents=True)
+            if os.path.lexists(dst):
+                replace_repo_leaf(dst, allowed=("file", "symlink"))
+            shutil.copy2(src_abs, dst)
+        elif child_type == "symlink":
+            src_abs, _ = ensure_live_source(live_child, home_root, ("symlink",))
+            target = os.readlink(src_abs)
+            dst = ensure_destination_in_repo(repo_child, repo_root, create_parents=True)
+            replace_repo_leaf(dst, allowed=("file", "symlink"))
+            os.symlink(target, dst)
+        else:
+            # Special files inside a replaced directory are skipped and noted.
+            skipped_specials.append(os.path.relpath(live_child, home_root))
+
+
+def execute_action(action, home_root, repo_root, dry_run, skipped_specials):
+    """Execute (or preview) one sync action.  Returns an error string or None."""
+    # Dry-run: validate nothing is written, just annotate the action.
+    if dry_run:
+        action["status"] = "dry-run"
+        return None
+
+    op = action["op"]
+    live_abs = os.path.join(home_root, action["path"])
+    repo_abs = os.path.join(repo_root, "home", action["path"])
+
+    try:
+        if op == "copy":
+            # Copy a regular live file over the repo destination.
+            src, _ = ensure_live_source(live_abs, home_root, ("file",))
+            dst = ensure_destination_in_repo(repo_abs, repo_root, create_parents=True)
+            if os.path.lexists(dst):
+                current = node_type(dst)
+                if current == "symlink":
+                    # Unlink first so copy2 cannot write through the symlink.
+                    os.unlink(dst)
+                elif current != "file":
+                    raise SafetyError(f"refusing to overwrite {current} with file: {dst}")
+            shutil.copy2(src, dst)
+
+        elif op in ("symlink", "replace-symlink"):
+            # Recreate the repo symlink with the live symlink's target.
+            src, _ = ensure_live_source(live_abs, home_root, ("symlink",))
+            target = os.readlink(src)
+            action["target"] = target
+            dst = ensure_destination_in_repo(repo_abs, repo_root, create_parents=True)
+            replace_repo_leaf(dst, allowed=("file", "symlink"))
+            os.symlink(target, dst)
+
+        elif op == "mkdir":
+            # Create an empty directory that exists only in live.
+            dst = ensure_destination_in_repo(repo_abs, repo_root, create_parents=True)
+            if os.path.lexists(dst):
+                if os.path.islink(dst) or not os.path.isdir(dst):
+                    raise SafetyError(f"refusing to replace non-directory: {dst}")
+            else:
+                os.mkdir(dst)
+
+        elif op == "replace-file":
+            # Same mechanics as copy, but a repo leaf may be replaced entirely.
+            src, _ = ensure_live_source(live_abs, home_root, ("file",))
+            dst = ensure_destination_in_repo(repo_abs, repo_root, create_parents=True)
+            replace_repo_leaf(dst, allowed=("file", "symlink"))
+            shutil.copy2(src, dst)
+
+        elif op == "replace-dir":
+            # Live directory replaces a repo file/symlink (never a repo dir).
+            src, _ = ensure_live_source(live_abs, home_root, ("dir",))
+            dst = ensure_destination_in_repo(repo_abs, repo_root, create_parents=True)
+            if os.path.lexists(dst):
+                current = node_type(dst)
+                if current not in ("file", "symlink"):
+                    raise SafetyError(f"refusing to replace {current} with directory: {dst}")
+                os.unlink(dst)
+            os.mkdir(dst)
+            skipped = []
+            copy_tree_live_to_repo(src, dst, repo_root, home_root, skipped)
+            if skipped:
+                action["skipped_specials"] = skipped
+
+        else:
+            raise SafetyError(f"unknown sync operation: {op}")
+
+        action["status"] = "done"
+        return None
+    except (OSError, SafetyError) as exc:
+        action["status"] = "error"
+        action["error"] = str(exc)
+        return f"{action['path']}: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Report assembly
+# ---------------------------------------------------------------------------
+
+
+def assemble_summary(entries):
+    """Aggregate entry statuses, item counts, sizes and drift flag."""
+    entry_status = {
+        "identical": 0,
+        "modified": 0,
+        "only_live": 0,
+        "only_repo": 0,
+        "missing": 0,
+        "error": 0,
+        "special": 0,
+    }
+    changes = {key: 0 for key in COUNT_KEYS}
+    sizes = {"home": 0, "repo": 0}
+    drifted_entries = 0
+
+    for entry in entries:
+        status_key = entry["status"].replace("-", "_")
+        entry_status[status_key] = entry_status.get(status_key, 0) + 1
+        if entry["status"] in ("modified", "only-live", "only-repo"):
+            drifted_entries += 1
+        for key in COUNT_KEYS:
+            changes[key] += entry["counts"][key]
+        sizes["home"] += entry["sizes"]["live"]
+        sizes["repo"] += entry["sizes"]["repo"]
+
+    # Drift is exactly: modified, only-live or only-repo changes/entries.
+    drift = any(changes[key] > 0 for key in ("modified", "only_live", "only_repo"))
+    return {
+        "entries": len(entries),
+        "entry_status": entry_status,
+        "changes": changes,
+        "sizes": sizes,
+        "drift": drift,
+        "drifted_entries": drifted_entries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Human-readable output
+# ---------------------------------------------------------------------------
+
+
+def describe_node(ntype, record, side):
+    """Describe a single leaf/dir for human output."""
+    if ntype == "file":
+        size_key = f"{side}_size"
+        return f"file, {fmt_size(record.get(size_key, 0))}"
+    if ntype == "dir":
+        return "empty directory"
+    if ntype == "symlink":
+        target = record.get(f"{side}_target", "")
+        return f"symlink -> {target}"
+    return f"special ({ntype}; not synced)"
+
+
+def format_counts(counts):
+    """Format per-entry item counts compactly (zero counts omitted)."""
+    parts = [f"{key}={counts[key]}" for key in COUNT_KEYS if counts[key]]
+    return ", ".join(parts) if parts else "no leaves"
+
+
+def format_change_change(change, show_diff):
+    """Return human lines for one change record."""
+    status = change["status"]
+    path = change["path"]
+    reason = change["reason"]
+    lines = []
+
+    if status == "modified":
+        if reason == "content":
+            def side_desc(side):
+                size = change.get(f"{side}_size", 0)
+                digest = change.get(f"{side}_sha256")
+                if digest:
+                    return f"{fmt_size(size)}, sha256 {digest[:12]}…"
+                return f"{fmt_size(size)}, sha256 unavailable"
+
+            lines.append(
+                f"    ~ {path}: content differs (live {side_desc('live')}; "
+                f"repo {side_desc('repo')})"
+            )
+        elif reason == "symlink-target":
+            lines.append(
+                f"    -> {path}: symlink target differs (live -> "
+                f"{change.get('live_target')}; repo -> {change.get('repo_target')})"
+            )
+        elif reason == "type-mismatch":
+            lines.append(
+                f"    ! {path}: type mismatch (live: {change.get('live_type')}; "
+                f"repo: {change.get('repo_type')})"
+            )
+        else:
+            lines.append(f"    ~ {path}: {reason}")
+
+    elif status == "only-live":
+        lines.append(
+            f"    + {path}: only in home / missing from repo "
+            f"({describe_node(change.get('live_type'), change, 'live')})"
+        )
+
+    elif status == "only-repo":
+        lines.append(
+            f"    - {path}: only in repo / missing in home "
+            f"({describe_node(change.get('repo_type'), change, 'repo')})"
+        )
+
+    elif status == "special":
+        lines.append(
+            f"    * {path}: special file (live: {change.get('live_type')}; "
+            f"repo: {change.get('repo_type')}); not compared/synced"
+        )
+
+    elif status == "error":
+        lines.append(f"    x {path}: {reason}")
+
+    else:
+        lines.append(f"    ? {path}: {status} ({reason})")
+
+    # Optional unified diff block (already gated by --diff and file size/type).
+    # Diff lines are emitted verbatim (no extra indentation) so the result is
+    # still a valid unified diff for tools and humans alike.
+    if show_diff and change.get("diff"):
+        for diff_line in change["diff"].splitlines():
+            lines.append(diff_line)
+    elif show_diff and change.get("diff_skipped"):
+        lines.append(f"      (diff skipped: {change['diff_skipped']})")
+
+    return lines
+
+
+def action_description(action, repo_root):
+    """Short human description of a sync action."""
+    op = action["op"]
+    rel = action["path"]
+    repo_rel = os.path.join("repo", "home", rel)
+    target = action.get("target")
+    if op == "copy":
+        return f"copy {rel} (home -> {repo_rel})"
+    if op == "mkdir":
+        return f"mkdir {repo_rel}"
+    if op in ("symlink", "replace-symlink"):
+        if target is None:
+            target = action.get("target", "")
+        return f"symlink {repo_rel} -> {target}"
+    if op == "replace-file":
+        return f"replace {repo_rel} with live file"
+    if op == "replace-dir":
+        return f"replace {repo_rel} with live directory"
+    return f"{op} {rel}"
+
+
+def render_human(report, quiet, show_diff):
+    """Build the human-readable report text (summary only when quiet)."""
+    lines = []
+    summary = report["summary"]
+    entries = report["entries"]
+
+    if not quiet:
+        lines.append(f"{TOOL} {report['version']}")
+        lines.append(f"Home:     {report['home']}")
+        lines.append(f"Repo:     {report['repo']}")
+        lines.append(f"Manifest: {report['manifest']} ({summary['entries']} entries)")
+        lines.append("")
+
+        # Group entries by status in a fixed, readable order.
+        for status in STATUS_ORDER:
+            group = [e for e in entries if e["status"] == status]
+            if not group:
+                continue
+            mark = STATUS_MARKS[status]
+            lines.append(f"== {STATUS_TITLES[status]} ({len(group)}) ==")
+            for entry in group:
+                entry_type = (
+                    f"live: {entry['live_type'] or '-'}, repo: {entry['repo_type'] or '-'}"
+                )
+                if status == "missing":
+                    lines.append(
+                        f"  {mark} {entry['path']}: absent in both home and repo "
+                        f"(manifest entry)"
+                    )
+                    continue
+                if status == "error":
+                    lines.append(
+                        f"  {mark} {entry['path']} [error] ({entry_type})"
+                    )
+                    for change in entry["changes"]:
+                        lines.extend(format_change_change(change, show_diff))
+                    continue
+                lines.append(
+                    f"  {mark} {entry['path']} [{status}] ({entry_type}; "
+                    f"live {fmt_size(entry['sizes']['live'])}, "
+                    f"repo {fmt_size(entry['sizes']['repo'])}; "
+                    f"{format_counts(entry['counts'])})"
+                )
+                for change in entry["changes"]:
+                    lines.extend(format_change_change(change, show_diff))
+            lines.append("")
+
+        # Scan/hash errors (non-fatal, but force exit code 2).
+        if report.get("errors"):
+            lines.append(f"Errors ({len(report['errors'])}):")
+            for err in report["errors"]:
+                lines.append(f"  x {err['path']}: {err['message']}")
+            lines.append("")
+
+    # Summary block is always printed, including --quiet.
+    entry_status = summary["entry_status"]
+    changes = summary["changes"]
+    drifted = summary["drifted_entries"]
+    lines.append(
+        f"Summary: {summary['entries']} entries, {drifted} drifted "
+        f"({entry_status['modified']} modified, {entry_status['only_live']} only-live, "
+        f"{entry_status['only_repo']} only-repo), {entry_status['identical']} identical, "
+        f"{entry_status['missing']} missing, {entry_status['error']} error, "
+        f"{entry_status['special']} special"
+    )
+    lines.append(
+        f"Changes: {changes['identical']} identical, {changes['modified']} modified, "
+        f"{changes['only_live']} only-live, {changes['only_repo']} only-repo, "
+        f"{changes['special']} special"
+    )
+    lines.append(
+        f"Sizes:   home {fmt_size(summary['sizes']['home'])}, "
+        f"repo {fmt_size(summary['sizes']['repo'])}"
+    )
+    lines.append("Drift detected." if summary["drift"] else "No drift detected.")
+
+    # Sync section: print action details unless quiet, always print summary.
+    sync = report["sync"]
+    if sync["enabled"]:
+        actions = sync["actions"]
+        errors = sync["errors"]
+        skipped = sync["skipped"]
+        untouched = sync.get("untouched_repo_only", [])
+        if not quiet:
+            mode = "dry run" if sync["dry_run"] else "apply"
+            lines.append("")
+            lines.append(f"Sync actions ({mode}, {len(actions)} planned):")
+            for action in actions:
+                status = action.get("status", "pending")
+                if status == "dry-run":
+                    prefix = "[dry-run]"
+                elif status == "done":
+                    prefix = "[synced]"
+                elif status == "error":
+                    prefix = "[error]"
+                else:
+                    prefix = "[planned]"
+                suffix = f" (error: {action['error']})" if action.get("error") else ""
+                lines.append(
+                    f"  {prefix} {action_description(action, report['repo'])}{suffix}"
+                )
+            for item in skipped:
+                lines.append(f"  [skip] {item['path']}: {item['reason']}")
+        # "planned" is the total number of actions selected by the scan;
+        # "applied" counts those actually completed (0 in dry-run mode).
+        planned = len(actions)
+        applied = sum(1 for a in actions if a.get("status") == "done")
+        failed = sum(1 for a in actions if a.get("status") == "error")
+        lines.append(
+            f"Sync: {planned} planned, {applied} applied, {len(skipped)} skipped, "
+            f"{failed} errors; {len(untouched)} repo-only path(s) left untouched"
+        )
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser():
+    """Create the argparse CLI parser."""
+    parser = argparse.ArgumentParser(
+        prog=TOOL,
+        description=(
+            "Compare the live home directory with a dotfiles repository and "
+            "optionally sync live changes back into the repository."
+        ),
+        epilog=(
+            "Exit codes: 0 = no drift, 1 = drift detected, 2 = usage or runtime error. "
+            "--sync never modifies live files and never deletes repo-only files."
+        ),
+    )
+    parser.add_argument(
+        "--repo",
+        metavar="DIR",
+        default=None,
+        help="dotfiles repository root (default: ~/dotfiles)",
+    )
+    parser.add_argument(
+        "--home",
+        metavar="DIR",
+        default=None,
+        help="live home directory to compare (default: $HOME)",
+    )
+    parser.add_argument(
+        "--manifest",
+        metavar="PATH",
+        default=None,
+        help="manifest file (default: <repo>/manifest.txt)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit a structured JSON report instead of human-readable output",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="human output: print only summary lines (JSON output is unaffected)",
+    )
+    parser.add_argument(
+        "--diff",
+        action="store_true",
+        help="show unified diffs for changed text files (<= 1 MiB, non-binary)",
+    )
+    parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="copy only-live/modified items from live home into repo/home",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview sync actions without changing anything (implies sync preview)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    return parser
+
+
+def main(argv=None):
+    """CLI entry point: parse args, compare, optionally sync, print, exit."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # Resolve roots from flags or defaults.
+    default_home = os.environ.get("HOME") or os.path.expanduser("~")
+    home_root = os.path.abspath(os.path.expanduser(args.home or default_home))
+    repo_root = os.path.abspath(
+        os.path.expanduser(args.repo or os.path.join(default_home, "dotfiles"))
+    )
+    manifest_path = (
+        os.path.abspath(os.path.expanduser(args.manifest))
+        if args.manifest
+        else os.path.join(repo_root, "manifest.txt")
+    )
+
+    # Validate required locations before doing any work.
+    try:
+        if not os.path.isdir(home_root):
+            raise DriftError(f"home directory does not exist: {home_root}")
+        if not os.path.isdir(repo_root):
+            raise DriftError(f"repository directory does not exist: {repo_root}")
+        if not os.path.isfile(manifest_path):
+            raise DriftError(
+                f"manifest not found: {manifest_path} "
+                f"(expected <repo>/manifest.txt or pass --manifest)"
+            )
+        rel_paths = read_manifest(manifest_path, home_root, repo_root)
+    except DriftError as exc:
+        print(f"{TOOL}: error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    # Quiet suppresses detail/diffs, so avoid computing diffs in that mode.
+    want_diff = bool(args.diff and not args.quiet)
+    comparer = Comparer(want_diff=want_diff)
+
+    # Compare every manifest path in order.
+    entries = [comparer.compare_entry(rel, home_root, repo_root) for rel in rel_paths]
+
+    # Sync is enabled by --sync or by --dry-run alone (always a preview).
+    sync_enabled = bool(args.sync or args.dry_run)
+    dry_run = bool(args.dry_run)
+    sync_report = {
+        "enabled": sync_enabled,
+        "dry_run": dry_run,
+        "actions": [],
+        "skipped": [],
+        "errors": [],
+        "untouched_repo_only": [],
+    }
+
+    if sync_enabled:
+        actions, skipped, untouched = build_sync_plan(entries)
+        # Fill in absolute paths so JSON actions are self-describing and the
+        # executor always targets the same locations that were planned.
+        for action in actions:
+            live_action_path = os.path.join(home_root, action["path"])
+            repo_action_path = os.path.join(repo_root, "home", action["path"])
+            action["source"] = None if action["op"] == "mkdir" else live_action_path
+            action["destination"] = repo_action_path
+        sync_report["actions"] = actions
+        sync_report["skipped"] = skipped
+        sync_report["untouched_repo_only"] = untouched
+
+        # One sync error must not abort remaining independent actions.
+        for action in actions:
+            error = execute_action(action, home_root, repo_root, dry_run, [])
+            if error:
+                sync_report["errors"].append(error)
+
+    # Assemble the final structured report (shared by JSON and human modes).
+    report = {
+        "tool": TOOL,
+        "version": VERSION,
+        "home": home_root,
+        "repo": repo_root,
+        "manifest": manifest_path,
+        "dry_run": dry_run,
+        "entries": entries,
+        "summary": assemble_summary(entries),
+        "errors": comparer.errors,
+        "sync": sync_report,
+    }
+
+    # Emit output: JSON is machine-only; human mode has grouped detail/summary.
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=True))
+    else:
+        sys.stdout.write(render_human(report, args.quiet, want_diff))
+
+    # Exit precedence: runtime/scan/sync errors (2), then drift (1), then ok (0).
+    if comparer.errors or sync_report["errors"]:
+        return EXIT_ERROR
+    if report["summary"]["drift"]:
+        return EXIT_DRIFT
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
