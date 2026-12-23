@@ -1,0 +1,12 @@
+{
+    "C_Cpp.autocomplete": "Enabled",
+    "C_Cpp.intelliSense": "Enabled",
+    "files.associations": {
+        "*.hpp": "cpp",
+        "*.h": "cpp",
+        "*.cpp": "cpp",
+        "*.c": "cpp"
+    },
+    "editor.formatOnSave": true,
+    "files.autoSave": "afterDelay"
+}
